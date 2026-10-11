@@ -137,6 +137,54 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
     pasteboard.writeObjects(&NSArray::from_retained_slice(&[item]))
 }
 
+/// Quick Look のサムネイル（PNG）を作り、そのパスを返す（R-007）。`qlmanage -t` を使う。
+/// 同じファイル（パス・サイズ・変更日が同じ）なら `cache_dir` に作った物を使い回す。
+pub fn quicklook_thumbnail(
+    path: &Path,
+    max_px: u32,
+    cache_dir: &Path,
+) -> io::Result<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(path)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (path, meta.len(), meta.modified().ok(), max_px).hash(&mut hasher);
+    let out_dir = cache_dir.join(format!("{:016x}", hasher.finish()));
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("名前がありません"))?;
+    let mut png_name = name.to_os_string();
+    png_name.push(".png");
+    let png = out_dir.join(png_name);
+    if png.is_file() {
+        return Ok(png);
+    }
+    std::fs::create_dir_all(&out_dir)?;
+    let status = Command::new("/usr/bin/qlmanage")
+        .arg("-t")
+        .arg("-s")
+        .arg(max_px.to_string())
+        .arg("-o")
+        .arg(&out_dir)
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    // qlmanage は作れなくても終了コード 0 を返すことがあるため、ファイルの有無で判断する
+    if status.success() && png.is_file() {
+        Ok(png)
+    } else {
+        Err(io::Error::other("この種類のファイルはプレビューできません"))
+    }
+}
+
+/// Quick Look のサムネイルの置き場所（`~/Library/Caches/file-classifier/quicklook`）。
+pub fn thumbnail_cache_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Library/Caches/file-classifier/quicklook")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -156,6 +204,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(move_to_trash(&dir.join("nope")).is_err());
+    }
+
+    #[test]
+    fn thumbnail_of_text_file() {
+        let base = std::env::temp_dir().join(format!("fc-ql-test-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("メモ.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let png = quicklook_thumbnail(&file, 256, &base.join("cache")).unwrap();
+        assert!(png.is_file());
+        // 2回目はキャッシュを使う（同じパス）
+        assert_eq!(
+            quicklook_thumbnail(&file, 256, &base.join("cache")).unwrap(),
+            png
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

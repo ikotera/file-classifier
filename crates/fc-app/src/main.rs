@@ -4,6 +4,7 @@
 
 mod context_menu;
 mod dialog;
+mod preview_pane;
 mod sidebar;
 mod text_input;
 mod theme;

@@ -10,6 +10,7 @@ pub mod filename;
 pub mod journal;
 pub mod listing;
 pub mod plan;
+pub mod preview;
 pub mod registry;
 pub mod search;
 pub mod tag;

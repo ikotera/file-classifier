@@ -18,7 +18,7 @@ use fc_core::config::{Config, DataDir};
 use fc_core::exclude::Exclusions;
 use fc_core::exec::{self, Outcome};
 use fc_core::journal::Journal;
-use fc_core::listing::{Entry, format_size, list_dir};
+use fc_core::listing::{Entry, list_dir};
 use fc_core::plan::{Plan, Planner, Request};
 use fc_core::registry::Registry;
 use fc_core::search::{self, Query};
@@ -56,7 +56,8 @@ actions!(
         Trash,
         StartRename,
         CopyFiles,
-        FocusSearch
+        FocusSearch,
+        TogglePreview
     ]
 );
 
@@ -64,7 +65,9 @@ actions!(
 macro_rules! builtin_keys {
     ($($key:literal => $action:expr),* $(,)?) => {
         /// 組み込みの操作に割り当て済みで、登録ショートカットには使えないキー。
-        pub const BUILTIN_KEYS: &[&str] = &[$($key),*, "cmd-q"];
+        /// Space は Quick Look ペインの切り替えに使う（入力欄で空白や変換を妨げないよう、キー割り当てではなく
+        /// `on_key_down` で受け取る）。
+        pub const BUILTIN_KEYS: &[&str] = &[$($key),*, "cmd-q", "space"];
 
         pub fn bind_keys(cx: &mut gpui::App) {
             let dialog = Some(DIALOG_CONTEXT);
@@ -119,6 +122,8 @@ pub const DIALOG_CONTEXT: &str = "Dialog";
 pub(crate) const ROW_HEIGHT: f32 = 24.0;
 const INDENT: f32 = 16.0;
 const TAGS_WIDTH: f32 = 220.0;
+/// Quick Look ペインを出しているときのタグ列の幅（名前の列が狭くなりすぎないように）。
+const TAGS_WIDTH_WITH_PREVIEW: f32 = 140.0;
 const SIZE_WIDTH: f32 = 90.0;
 const DATE_WIDTH: f32 = 130.0;
 
@@ -167,6 +172,14 @@ pub struct Workspace {
     search_input: Entity<TextInput>,
     /// 検索中なら、その状態。右ペインには検索結果を表示する。
     pub(crate) search: Option<SearchState>,
+    /// Quick Look ペインを出しているか（R-007）。
+    pub(crate) show_preview: bool,
+    pub(crate) preview: Option<crate::preview_pane::PreviewState>,
+    pub(crate) preview_generation: u64,
+    /// 数え終わったフォルダの合計サイズ（R-018）。
+    pub(crate) sizes: std::collections::HashMap<PathBuf, u64>,
+    /// 実行中のフォルダサイズの計算を止める旗。
+    pub(crate) size_cancel: Arc<AtomicBool>,
 }
 
 /// 検索の状態（R-017）。
@@ -255,9 +268,22 @@ impl Workspace {
             places: places(),
             search_input,
             search: None,
+            show_preview: false,
+            preview: None,
+            preview_generation: 0,
+            sizes: std::collections::HashMap::new(),
+            size_cancel: Arc::new(AtomicBool::new(false)),
         };
         this.load(start, cx);
         this
+    }
+
+    fn tags_width(&self) -> f32 {
+        if self.show_preview {
+            TAGS_WIDTH_WITH_PREVIEW
+        } else {
+            TAGS_WIDTH
+        }
     }
 
     pub(crate) fn set_message(
@@ -292,7 +318,11 @@ impl Workspace {
                 }
                 this.loading = false;
                 match result {
-                    Ok(entries) => this.tree.set_root(entries),
+                    Ok(entries) => {
+                        this.tree.set_root(entries);
+                        this.schedule_sizes(cx);
+                        this.update_preview(cx);
+                    }
                     Err(e) => {
                         this.tree.set_root(Vec::new());
                         this.message = Some((format!("読み込めません: {e}"), true));
@@ -352,7 +382,9 @@ impl Workspace {
                 }
                 match lists {
                     (Ok(root_list), children) => {
-                        this.tree.restore(root_list, children, selected, cursor)
+                        this.tree.restore(root_list, children, selected, cursor);
+                        this.schedule_sizes(cx);
+                        this.update_preview(cx);
                     }
                     (Err(e), _) => {
                         this.tree.set_root(Vec::new());
@@ -397,6 +429,7 @@ impl Workspace {
     }
 
     fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
+        self.clear_sizes();
         self.reload(Vec::new(), cx);
     }
 
@@ -415,6 +448,7 @@ impl Workspace {
                 .await;
             this.update(cx, |this, cx| {
                 this.tree.insert_children(&dir, result.unwrap_or_default());
+                this.schedule_sizes(cx);
                 cx.notify();
             })
             .ok();
@@ -643,6 +677,9 @@ impl Workspace {
             text += "。⌘Z で取り消せます";
         }
         self.set_message(text, !outcome.failed.is_empty(), cx);
+        if !outcome.done.is_empty() {
+            self.clear_sizes();
+        }
         let retagged = if chain {
             retagged_auto_dirs(&renames)
         } else {
@@ -782,6 +819,8 @@ impl Workspace {
                 let selected = keep.unwrap_or_default();
                 this.tree
                     .restore(result.entries, Vec::new(), selected, None);
+                this.schedule_sizes(cx);
+                this.update_preview(cx);
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             })
@@ -1031,6 +1070,9 @@ impl Workspace {
             let tag = t.name.clone();
             cx.stop_propagation();
             self.remove_tags(vec![tag], window, cx);
+        } else if pressed.key == "space" && pressed.modifiers == gpui::Modifiers::none() {
+            cx.stop_propagation();
+            self.toggle_preview(&TogglePreview, window, cx);
         }
     }
 
@@ -1055,6 +1097,7 @@ impl Workspace {
         if let Some(c) = self.tree.cursor {
             self.scroll.scroll_to_item(c, ScrollStrategy::Top);
         }
+        self.update_preview(cx);
         cx.notify();
     }
 
@@ -1073,6 +1116,7 @@ impl Workspace {
             self.tree.click(parent, false, false);
             self.scroll.scroll_to_item(parent, ScrollStrategy::Top);
         }
+        self.update_preview(cx);
         cx.notify();
     }
 
@@ -1103,6 +1147,7 @@ impl Workspace {
         }
         let m = event.modifiers();
         self.tree.click(ix, m.platform, m.shift);
+        self.update_preview(cx);
         cx.notify();
     }
 
@@ -1158,6 +1203,13 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, w, cx| this.start_rename(&StartRename, w, cx))),
             )
             .child(
+                button("preview", "◨", "Space", true)
+                    .when(self.show_preview, |d| d.bg(theme.selection_unfocused))
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.toggle_preview(&TogglePreview, w, cx)),
+                    ),
+            )
+            .child(
                 button("trash", "🗑", "⌘⌫", !self.tree.selected.is_empty())
                     .on_click(cx.listener(|this, _, w, cx| this.trash(&Trash, w, cx))),
             )
@@ -1204,7 +1256,7 @@ impl Workspace {
             .border_b_1()
             .border_color(theme.border)
             .child(cell("名前").flex_1().pl(px(INDENT)))
-            .child(cell("タグ").w(px(TAGS_WIDTH)))
+            .child(cell("タグ").w(px(self.tags_width())))
             .child(cell("サイズ").w(px(SIZE_WIDTH)).flex().justify_end())
             .child(cell("変更日").w(px(DATE_WIDTH)).pl_4())
     }
@@ -1313,7 +1365,7 @@ impl Workspace {
                                 .flex()
                                 .justify_end()
                                 .text_color(muted)
-                                .child(entry.size.map_or_else(|| "--".to_owned(), format_size)),
+                                .child(self.size_text(entry)),
                         )
                         .child(
                             div()
@@ -1340,7 +1392,7 @@ impl Workspace {
 
     fn render_tags(&self, entry: &Entry, theme: &Theme) -> impl IntoElement {
         let mut cell = div()
-            .w(px(TAGS_WIDTH))
+            .w(px(self.tags_width()))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1450,6 +1502,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::trash))
             .on_action(cx.listener(|this, _: &CopyFiles, _, cx| this.copy_files(cx)))
             .on_action(cx.listener(Self::focus_search))
+            .on_action(cx.listener(Self::toggle_preview))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.context_menu.is_some() {
                     this.close_context_menu(cx);
@@ -1480,7 +1533,10 @@ impl Render for Workspace {
                             .flex_col()
                             .child(self.render_header(&theme))
                             .child(list),
-                    ),
+                    )
+                    .when_some(self.render_preview_pane(&theme, cx), |d, pane| {
+                        d.child(pane)
+                    }),
             )
             .child(self.render_status(&theme))
             .when_some(self.render_context_menu(&theme, cx), |d, menu| {

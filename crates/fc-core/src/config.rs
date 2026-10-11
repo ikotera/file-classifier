@@ -29,6 +29,9 @@ pub struct Config {
     pub batch_size: Option<usize>,
     /// Windows から使う SMB 上のルート。パス全体の長さの警告に使う（§4.4）。
     pub windows_roots: Vec<WindowsRoot>,
+    /// 右ペインにフォルダの合計サイズを表示するか（R-018）。中を全て数えるため、
+    /// ネットワーク越しの共有では重くなりうる。
+    pub folder_sizes: bool,
 }
 
 impl Default for Config {
@@ -38,6 +41,7 @@ impl Default for Config {
             confirm: true,
             batch_size: None,
             windows_roots: Vec::new(),
+            folder_sizes: true,
         }
     }
 }
