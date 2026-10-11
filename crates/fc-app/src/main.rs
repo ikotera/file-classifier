@@ -2,6 +2,7 @@
 //!
 //! 起動: `file-classifier [フォルダ]`（省略時はホーム）。`FC_MEASURE=1` で初回描画までの時間を表示する。
 
+mod context_menu;
 mod dialog;
 mod sidebar;
 mod text_input;

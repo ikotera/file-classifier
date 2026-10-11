@@ -1762,6 +1762,8 @@ name = "fc-mac"
 version = "0.0.1"
 dependencies = [
  "fc-core",
+ "objc2",
+ "objc2-app-kit",
  "objc2-foundation",
 ]
 

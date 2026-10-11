@@ -22,9 +22,9 @@ use fc_core::tag::TagName;
 use fc_core::vocab::Vocabulary;
 use gpui::{
     AnyElement, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Render,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle,
-    Window, actions, div, prelude::FluentBuilder, px, uniform_list,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+    ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder, px, uniform_list,
 };
 
 use crate::text_input::{TextInput, TextInputEvent};
@@ -50,7 +50,8 @@ actions!(
         Confirm,
         Dismiss,
         Trash,
-        StartRename
+        StartRename,
+        CopyFiles
     ]
 );
 
@@ -88,6 +89,7 @@ builtin_keys! {
     "cmd-r" => Refresh,
     "cmd-z" => Undo,
     "cmd-backspace" => Trash,
+    "cmd-c" => CopyFiles,
     // Enter は確認画面では「実行」、それ以外では名前変更（Finder と同じ）
     "enter" => Confirm,
     "escape" => Dismiss,
@@ -150,6 +152,8 @@ pub struct Workspace {
     pub(crate) dialog: Option<Dialog>,
     /// ショートカットの入力待ち（R-004）。
     pub(crate) capturing: Option<KeySlot>,
+    /// 右クリックメニュー（R-006）。
+    pub(crate) context_menu: Option<crate::context_menu::ContextMenu>,
     /// ステータスバーに出すメッセージと、それがエラーかどうか。
     message: Option<(String, bool)>,
     pub(crate) places: Vec<(SharedString, PathBuf)>,
@@ -189,6 +193,7 @@ impl Workspace {
             busy: false,
             dialog: None,
             capturing: None,
+            context_menu: None,
             message,
             places: places(),
         };
@@ -359,7 +364,7 @@ impl Workspace {
     }
 
     /// 開く: フォルダは右ペインで開き、ファイルは既定のアプリで開く（R-015）。
-    fn open_entries(&mut self, entries: Vec<Rc<Entry>>, cx: &mut Context<Self>) {
+    pub(crate) fn open_entries(&mut self, entries: Vec<Rc<Entry>>, cx: &mut Context<Self>) {
         let (dirs, files): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.is_dir());
         if !files.is_empty() {
             let paths: Vec<&Path> = files.iter().map(|e| e.path.as_path()).collect();
@@ -652,7 +657,12 @@ impl Workspace {
     // ---- 名前変更（R-005）とゴミ箱 ----
 
     /// 選択中の1項目の名前変更を始める。タグと拡張子を除いた元の名前だけを編集させる。
-    fn start_rename(&mut self, _: &StartRename, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_rename(
+        &mut self,
+        _: &StartRename,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let selection = self.tree.selection();
         let [entry] = selection.as_slice() else {
             return self.set_message("名前を変更する項目を1つだけ選択してください", true, cx);
@@ -709,7 +719,7 @@ impl Workspace {
     }
 
     /// 選択中の項目をゴミ箱へ移す。確認はせず、⌘Z で戻せるようにジャーナルに記録する。
-    fn trash(&mut self, _: &Trash, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn trash(&mut self, _: &Trash, _: &mut Window, cx: &mut Context<Self>) {
         let targets = self.selected_paths();
         if targets.is_empty() || self.busy || self.dialog.is_some() {
             return;
@@ -1012,6 +1022,12 @@ impl Workspace {
                         .on_click(cx.listener(move |this, event, window, cx| {
                             this.on_row_click(ix, event, window, cx)
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                this.open_context_menu(ix, event.position, window, cx)
+                            }),
+                        )
                         .into_any_element(),
                 )
             })
@@ -1113,8 +1129,11 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(Self::start_rename))
             .on_action(cx.listener(Self::trash))
+            .on_action(cx.listener(|this, _: &CopyFiles, _, cx| this.copy_files(cx)))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                if this.dialog.is_some() {
+                if this.context_menu.is_some() {
+                    this.close_context_menu(cx);
+                } else if this.dialog.is_some() {
                     this.close_dialog(window, cx);
                 }
             }))
@@ -1142,6 +1161,9 @@ impl Render for Workspace {
                     ),
             )
             .child(self.render_status(&theme))
+            .when_some(self.render_context_menu(&theme, cx), |d, menu| {
+                d.child(menu)
+            })
             .when_some(self.render_dialog(&theme, cx), |d, dialog| d.child(dialog))
     }
 }
