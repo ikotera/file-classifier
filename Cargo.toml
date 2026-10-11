@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/fc-core", "crates/fc-mac", "crates/fc-cli", "crates/fc-app"]
+# GUI を含まないクレートだけを既定のビルド・テスト対象にする（PLAN.md §9.1）
+default-members = ["crates/fc-core", "crates/fc-mac", "crates/fc-cli"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

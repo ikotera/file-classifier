@@ -1,0 +1,19 @@
+[package]
+name = "fc-app"
+description = "file-classifier の GUI 本体（GPUI）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "file-classifier"
+path = "src/main.rs"
+
+[dependencies]
+fc-core = { path = "../fc-core" }
+fc-mac = { path = "../fc-mac" }
+gpui = "0.2"
+
+[lints]
+workspace = true

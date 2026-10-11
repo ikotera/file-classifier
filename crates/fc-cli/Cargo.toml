@@ -1,0 +1,17 @@
+[package]
+name = "fc-cli"
+description = "file-classifier のコマンドラインツール"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fc"
+path = "src/main.rs"
+
+[dependencies]
+fc-core = { path = "../fc-core" }
+
+[lints]
+workspace = true

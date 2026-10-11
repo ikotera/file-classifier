@@ -1,0 +1,13 @@
+[package]
+name = "fc-mac"
+description = "file-classifier の macOS 固有処理"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fc-core = { path = "../fc-core" }
+
+[lints]
+workspace = true
