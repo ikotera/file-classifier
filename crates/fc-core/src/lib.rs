@@ -8,6 +8,7 @@ pub mod exclude;
 pub mod exec;
 pub mod filename;
 pub mod journal;
+pub mod listing;
 pub mod plan;
 pub mod tag;
 pub mod validate;

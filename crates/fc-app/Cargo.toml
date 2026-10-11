@@ -11,6 +11,7 @@ name = "file-classifier"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 fc-core = { path = "../fc-core" }
 fc-mac = { path = "../fc-mac" }
 gpui = "0.2"
