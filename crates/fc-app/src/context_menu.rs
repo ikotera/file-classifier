@@ -3,10 +3,12 @@
 //! Finder の標準的なコマンド（開く、このアプリケーションで開く、コピー、ゴミ箱に入れる）と、
 //! finder_extension の機能（名前をコピー、パスをコピー、名前で検索）を、選択中の複数項目に実行する。
 //! フォルダを選んでいるときは、自動タグのオン・オフと付け直しも出す（R-010）。
+//! zip・rar の圧縮、解凍、相互変換も出す（R-019）。
 
 use std::path::PathBuf;
 
 use fc_mac::AppInfo;
+use fc_mac::archive::{self, Format};
 use fc_mac::finder_ext;
 use gpui::{
     AnyElement, Context, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -21,6 +23,24 @@ pub(crate) struct ContextMenu {
     /// 開いた位置（ウィンドウ座標）。
     pub position: Point<Pixels>,
     pub page: MenuPage,
+}
+
+/// 圧縮・解凍・変換の種類（R-019）。
+#[derive(Clone, Copy)]
+pub(crate) enum ArchiveOp {
+    Compress(Format),
+    Extract,
+    Convert(Format),
+}
+
+impl ArchiveOp {
+    fn label(self) -> String {
+        match self {
+            Self::Compress(f) => format!("{} に圧縮", f.label()),
+            Self::Extract => "解凍".to_owned(),
+            Self::Convert(f) => format!("{} に変換", f.label()),
+        }
+    }
 }
 
 pub(crate) enum MenuPage {
@@ -56,6 +76,50 @@ impl Workspace {
         if self.context_menu.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// 選択中の項目を圧縮・解凍・変換する（R-019）。出来上がったら元はゴミ箱へ移し、⌘Z で戻せるよう記録する。
+    fn archive_op(&mut self, op: ArchiveOp, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.selected_paths();
+        if targets.is_empty() || self.busy {
+            return;
+        }
+        self.busy = true;
+        self.set_message(
+            format!("{}中…（{} 件）", op.label(), targets.len()),
+            false,
+            cx,
+        );
+        let journal = self.journal.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let results = targets
+                        .into_iter()
+                        .map(|path| {
+                            let made = match op {
+                                ArchiveOp::Compress(f) => archive::compress(&path, f),
+                                ArchiveOp::Extract => archive::extract(&path),
+                                ArchiveOp::Convert(f) => archive::convert(&path, f),
+                            };
+                            // 出来上がった物があるときだけ、元をゴミ箱へ移す
+                            let trashed = made
+                                .map_err(|e| e.to_string())
+                                .and_then(|_| fc_mac::move_to_trash(&path));
+                            (path, trashed)
+                        })
+                        .collect();
+                    let description = format!("{}（元をゴミ箱へ）", op.label());
+                    fc_core::exec::record_external(&journal, &description, results)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.finish(result, &format!("{}: ", op.label()), false, window, cx)
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 選択中の項目をクリップボードへコピーする（Finder で貼り付けると複製される）。
@@ -133,6 +197,20 @@ impl Workspace {
         let dirs: Vec<_> = selection.iter().filter(|e| e.is_dir()).collect();
         let all_auto = !dirs.is_empty() && dirs.iter().all(|e| e.auto_tag);
         let any_auto = dirs.iter().any(|e| e.auto_tag);
+        // 選択が全てアーカイブなら解凍と変換を出す
+        let formats: Vec<Option<Format>> = selection
+            .iter()
+            .map(|e| {
+                if e.is_dir() {
+                    None
+                } else {
+                    Format::of(&e.path)
+                }
+            })
+            .collect();
+        let all_archives = count > 0 && formats.iter().all(Option::is_some);
+        let all_zip = all_archives && formats.iter().all(|f| *f == Some(Format::Zip));
+        let all_rar = all_archives && formats.iter().all(|f| *f == Some(Format::Rar));
 
         let item = |id: ElementId, label: String, shortcut: &'static str, enabled: bool| {
             div()
@@ -270,6 +348,38 @@ impl Workspace {
                                         ))
                                     }),
                             )
+                    })
+                    .child(separator())
+                    .child(item("zip".into(), "zip に圧縮".into(), "", count > 0).on_click(act!(
+                        |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                            this.archive_op(ArchiveOp::Compress(Format::Zip), w, cx)
+                        }
+                    )))
+                    .child(item("rar".into(), "rar に圧縮".into(), "", count > 0).on_click(act!(
+                        |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                            this.archive_op(ArchiveOp::Compress(Format::Rar), w, cx)
+                        }
+                    )))
+                    .when(all_archives, |panel| {
+                        panel.child(item("extract".into(), "解凍".into(), "", true).on_click(act!(
+                            |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                                this.archive_op(ArchiveOp::Extract, w, cx)
+                            }
+                        )))
+                    })
+                    .when(all_zip, |panel| {
+                        panel.child(item("to-rar".into(), "rar に変換".into(), "", true).on_click(act!(
+                            |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                                this.archive_op(ArchiveOp::Convert(Format::Rar), w, cx)
+                            }
+                        )))
+                    })
+                    .when(all_rar, |panel| {
+                        panel.child(item("to-zip".into(), "zip に変換".into(), "", true).on_click(act!(
+                            |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                                this.archive_op(ArchiveOp::Convert(Format::Zip), w, cx)
+                            }
+                        )))
                     })
                     .child(separator())
                     .child(

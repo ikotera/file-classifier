@@ -23,7 +23,7 @@ use crate::theme::Theme;
 use crate::workspace::{TogglePreview, Workspace, tag_chip};
 
 /// ペインの幅。
-const PANE_WIDTH: f32 = 320.0;
+pub(crate) const PANE_WIDTH: f32 = 320.0;
 /// サムネイルの大きさ（ピクセル）。Retina でも粗くならないよう表示幅の2倍強にする。
 const THUMBNAIL_PX: u32 = 720;
 /// カーソルが止まってからプレビューを作るまでの時間（キーを押し続けたときに無駄に作らないため）。

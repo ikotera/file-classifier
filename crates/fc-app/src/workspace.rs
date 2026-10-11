@@ -57,7 +57,9 @@ actions!(
         StartRename,
         CopyFiles,
         FocusSearch,
-        TogglePreview
+        TogglePreview,
+        ViewList,
+        ViewIcons
     ]
 );
 
@@ -99,6 +101,8 @@ builtin_keys! {
     "cmd-backspace" => Trash,
     "cmd-c" => CopyFiles,
     "cmd-f" => FocusSearch,
+    "cmd-1" => ViewList,
+    "cmd-2" => ViewIcons,
     // Enter は確認画面では「実行」、それ以外では名前変更（Finder と同じ）
     "enter" => Confirm,
     "escape" => Dismiss,
@@ -148,7 +152,7 @@ pub struct Workspace {
     pub(crate) config: Arc<Config>,
     pub(crate) vocab: Arc<Vocabulary>,
     pub(crate) data: DataDir,
-    journal: Journal,
+    pub(crate) journal: Journal,
     pub(crate) registry: Registry,
     /// 右ペインに表示しているフォルダ。
     pub(crate) current: PathBuf,
@@ -172,6 +176,8 @@ pub struct Workspace {
     search_input: Entity<TextInput>,
     /// 検索中なら、その状態。右ペインには検索結果を表示する。
     pub(crate) search: Option<SearchState>,
+    /// 検索欄の切り替え: `true` なら Spotlight で内容を検索する（R-021）。
+    pub(crate) search_content: bool,
     /// Quick Look ペインを出しているか（R-007）。
     pub(crate) show_preview: bool,
     pub(crate) preview: Option<crate::preview_pane::PreviewState>,
@@ -180,6 +186,11 @@ pub struct Workspace {
     pub(crate) sizes: std::collections::HashMap<PathBuf, u64>,
     /// 実行中のフォルダサイズの計算を止める旗。
     pub(crate) size_cancel: Arc<AtomicBool>,
+    /// 一覧表示かアイコン表示か（R-020）。
+    pub(crate) view_mode: crate::icon_view::ViewMode,
+    pub(crate) thumbs: crate::icon_view::Thumbs,
+    /// 直近の描画でのアイコン表示の列数。
+    pub(crate) icon_cols: usize,
 }
 
 /// 検索の状態（R-017）。
@@ -189,6 +200,8 @@ pub(crate) struct SearchState {
     pub query: String,
     pub running: bool,
     pub truncated: bool,
+    /// Spotlight による内容検索か（R-021）。
+    pub content: bool,
     /// 実行中の検索を止める旗。新しい検索を始めるときに立てる。
     cancel: Arc<AtomicBool>,
 }
@@ -268,11 +281,15 @@ impl Workspace {
             places: places(),
             search_input,
             search: None,
+            search_content: false,
             show_preview: false,
             preview: None,
             preview_generation: 0,
             sizes: std::collections::HashMap::new(),
             size_cancel: Arc::new(AtomicBool::new(false)),
+            view_mode: Default::default(),
+            thumbs: Default::default(),
+            icon_cols: 1,
         };
         this.load(start, cx);
         this
@@ -642,7 +659,7 @@ impl Workspace {
 
     /// 実行後の後始末: 登録済フォルダのパスを追従させ、結果を表示して読み直す。
     /// `chain` なら、自動タグがオンのフォルダのタグが変わったときに、中のファイルへの付け直しを提案する。
-    fn finish(
+    pub(crate) fn finish(
         &mut self,
         result: std::io::Result<Outcome>,
         prefix: &str,
@@ -790,9 +807,10 @@ impl Workspace {
         let cancel = Arc::new(AtomicBool::new(false));
         self.search = Some(SearchState {
             root: root.clone(),
-            query: text,
+            query: text.clone(),
             running: true,
             truncated: false,
+            content: self.search_content,
             cancel: cancel.clone(),
         });
         self.message = None;
@@ -800,12 +818,31 @@ impl Workspace {
         let generation = self.generation;
         cx.notify();
         let (config, data_dir) = (self.config.clone(), self.data.path().to_owned());
+        // 内容検索は名前の語を Spotlight に渡す。語が無い（タグだけの）ときは名前検索にする
+        let terms = Query::text_terms(&text);
+        let content = self.search_content && !terms.is_empty();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let mut ex = Exclusions::new(config.exclude.clone(), data_dir);
-                    search::search(&root, &query, &mut ex, &cancel, SEARCH_LIMIT)
+                    if !content {
+                        return search::search(&root, &query, &mut ex, &cancel, SEARCH_LIMIT);
+                    }
+                    let mut result = search::SearchResult::default();
+                    match fc_mac::spotlight_search(&root, &terms, SEARCH_LIMIT) {
+                        Ok(paths) => {
+                            result.truncated = paths.len() >= SEARCH_LIMIT;
+                            result.entries = paths
+                                .iter()
+                                .filter(|p| ex.check(p).is_none())
+                                .filter_map(|p| fc_core::listing::entry_for(p))
+                                .filter(|e| query.matches_tags(e))
+                                .collect();
+                        }
+                        Err(_) => result.cancelled = cancel.load(Ordering::Relaxed),
+                    }
+                    result
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -815,6 +852,13 @@ impl Workspace {
                 if let Some(s) = &mut this.search {
                     s.running = false;
                     s.truncated = result.truncated;
+                }
+                if content && result.entries.is_empty() {
+                    this.message = Some((
+                        "見つかりませんでした（Spotlight の索引が無い場所、例えば多くのネットワーク共有では内容検索できません）"
+                            .into(),
+                        false,
+                    ));
                 }
                 let selected = keep.unwrap_or_default();
                 this.tree
@@ -827,6 +871,20 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    /// 検索欄の「名前／内容」を切り替える。検索中なら同じ語で探し直す。
+    fn toggle_search_mode(&mut self, cx: &mut Context<Self>) {
+        self.search_content = !self.search_content;
+        let mode = if self.search_content {
+            "内容（Spotlight）"
+        } else {
+            "名前"
+        };
+        self.set_message(format!("{mode}で検索します"), false, cx);
+        if let Some(query) = self.search.as_ref().map(|s| s.query.clone()) {
+            self.run_search(query, None, cx);
+        }
     }
 
     /// 検索の状態だけを消す（検索欄の文字も消す）。
@@ -1076,32 +1134,55 @@ impl Workspace {
         }
     }
 
+    /// ↑↓ で動く行数。アイコン表示では1行（列数ぶん）。
+    fn row_step(&self) -> isize {
+        if self.view_mode == crate::icon_view::ViewMode::Icons {
+            self.icon_cols.max(1) as isize
+        } else {
+            1
+        }
+    }
+
     fn move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_cursor(-1, false, cx);
+        self.move_cursor(-self.row_step(), false, cx);
     }
 
     fn move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_cursor(1, false, cx);
+        self.move_cursor(self.row_step(), false, cx);
     }
 
     fn extend_up(&mut self, _: &ExtendUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_cursor(-1, true, cx);
+        self.move_cursor(-self.row_step(), true, cx);
     }
 
     fn extend_down(&mut self, _: &ExtendDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_cursor(1, true, cx);
+        self.move_cursor(self.row_step(), true, cx);
+    }
+
+    /// カーソルの行が見えるようにスクロールする。アイコン表示ではセルのある行。
+    pub(crate) fn scroll_to_cursor(&self, cursor: usize) {
+        let item = if self.view_mode == crate::icon_view::ViewMode::Icons {
+            cursor / self.icon_cols.max(1)
+        } else {
+            cursor
+        };
+        self.scroll.scroll_to_item(item, ScrollStrategy::Top);
     }
 
     fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         self.tree.move_cursor(delta, extend);
         if let Some(c) = self.tree.cursor {
-            self.scroll.scroll_to_item(c, ScrollStrategy::Top);
+            self.scroll_to_cursor(c);
         }
         self.update_preview(cx);
         cx.notify();
     }
 
     fn expand(&mut self, _: &Expand, _: &mut Window, cx: &mut Context<Self>) {
+        // アイコン表示では → で次の項目へ
+        if self.view_mode == crate::icon_view::ViewMode::Icons {
+            return self.move_cursor(1, false, cx);
+        }
         if let Some(c) = self.tree.cursor {
             self.expand_row(c, cx);
         }
@@ -1109,6 +1190,9 @@ impl Workspace {
 
     /// 閉じる。閉じた行なら親の行へ移る（Finder と同じ）。
     fn collapse(&mut self, _: &Collapse, _: &mut Window, cx: &mut Context<Self>) {
+        if self.view_mode == crate::icon_view::ViewMode::Icons {
+            return self.move_cursor(-1, false, cx);
+        }
         let Some(c) = self.tree.cursor else { return };
         if self.tree.rows[c].expanded {
             self.tree.collapse(c);
@@ -1130,7 +1214,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn on_row_click(
+    pub(crate) fn on_row_click(
         &mut self,
         ix: usize,
         event: &ClickEvent,
@@ -1203,6 +1287,24 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, w, cx| this.start_rename(&StartRename, w, cx))),
             )
             .child(
+                button("view-list", "☰", "⌘1", true)
+                    .when(self.view_mode == crate::icon_view::ViewMode::List, |d| {
+                        d.bg(theme.selection_unfocused)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_view_mode(crate::icon_view::ViewMode::List, cx)
+                    })),
+            )
+            .child(
+                button("view-icons", "▦", "⌘2", true)
+                    .when(self.view_mode == crate::icon_view::ViewMode::Icons, |d| {
+                        d.bg(theme.selection_unfocused)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_view_mode(crate::icon_view::ViewMode::Icons, cx)
+                    })),
+            )
+            .child(
                 button("preview", "◨", "Space", true)
                     .when(self.show_preview, |d| d.bg(theme.selection_unfocused))
                     .on_click(
@@ -1242,6 +1344,28 @@ impl Workspace {
                     .text_sm()
                     .child(div().text_color(theme.fg_muted).child("⌕"))
                     .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                    .child(
+                        div()
+                            .id("search-mode")
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(self.search_content, |d| {
+                                d.bg(theme.selection).text_color(theme.selection_fg)
+                            })
+                            .when(!self.search_content, |d| {
+                                d.border_1()
+                                    .border_color(theme.border)
+                                    .text_color(theme.fg_muted)
+                            })
+                            .child(if self.search_content {
+                                "内容"
+                            } else {
+                                "名前"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_search_mode(cx))),
+                    )
                     .child(div().text_xs().text_color(theme.fg_muted).child("⌘F")),
             )
     }
@@ -1425,8 +1549,13 @@ impl Workspace {
             };
             (
                 format!(
-                    "{} 件見つかりました{more}。Esc で検索を終える",
-                    self.tree.len()
+                    "{} 件見つかりました{}{more}。Esc で検索を終える",
+                    self.tree.len(),
+                    if search.content {
+                        "（内容検索）"
+                    } else {
+                        ""
+                    }
                 ),
                 false,
             )
@@ -1460,15 +1589,30 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
-        let list = uniform_list(
-            "rows",
-            self.tree.len(),
-            cx.processor(|this, range: Range<usize>, window, cx| {
-                this.render_rows(range, window, cx)
-            }),
-        )
-        .track_scroll(self.scroll.clone())
-        .flex_1();
+        let icons = self.view_mode == crate::icon_view::ViewMode::Icons;
+        let list = if icons {
+            self.icon_cols = self.icon_columns(window);
+            let rows = self.tree.len().div_ceil(self.icon_cols);
+            uniform_list(
+                "icons",
+                rows,
+                cx.processor(|this, range: Range<usize>, window, cx| {
+                    this.render_icon_rows(range, window, cx)
+                }),
+            )
+            .track_scroll(self.scroll.clone())
+            .flex_1()
+        } else {
+            uniform_list(
+                "rows",
+                self.tree.len(),
+                cx.processor(|this, range: Range<usize>, window, cx| {
+                    this.render_rows(range, window, cx)
+                }),
+            )
+            .track_scroll(self.scroll.clone())
+            .flex_1()
+        };
         div()
             .key_context(if self.capturing.is_some() {
                 CAPTURE_CONTEXT
@@ -1503,6 +1647,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CopyFiles, _, cx| this.copy_files(cx)))
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::toggle_preview))
+            .on_action(cx.listener(|this, _: &ViewList, _, cx| {
+                this.set_view_mode(crate::icon_view::ViewMode::List, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ViewIcons, _, cx| {
+                this.set_view_mode(crate::icon_view::ViewMode::Icons, cx)
+            }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.context_menu.is_some() {
                     this.close_context_menu(cx);
@@ -1531,7 +1681,7 @@ impl Render for Workspace {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(self.render_header(&theme))
+                            .when(!icons, |d| d.child(self.render_header(&theme)))
                             .child(list),
                     )
                     .when_some(self.render_preview_pane(&theme, cx), |d, pane| {

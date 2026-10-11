@@ -42,6 +42,12 @@ impl<'a> TaggedName<'a> {
         format_name(self.base, &tags, self.ext)
     }
 
+    /// 拡張子だけを差し替えたファイル名を作る（圧縮・解凍で使う。R-019）。タグは保つ。
+    /// 空文字列を渡すと拡張子を外す。
+    pub fn with_ext(&self, ext: &str) -> String {
+        format_name(self.base, &self.tags, ext)
+    }
+
     /// 元の名前だけを差し替えたファイル名を作る（R-005）。タグと拡張子は保つ。
     pub fn with_base(&self, base: &str) -> String {
         format_name(base, &self.tags, self.ext)
@@ -241,6 +247,14 @@ mod tests {
         let renamed = p.with_tags(tags(&["inv"]), &NoVocabulary);
         assert_eq!(renamed, "か\u{3099}いド{inv}.pdf");
         assert_eq!(parse(&renamed).with_tags(Vec::new(), &NoVocabulary), nfd);
+    }
+
+    #[test]
+    fn replace_extension() {
+        assert_eq!(parse("a{inv}.pdf").with_ext(".zip"), "a{inv}.zip");
+        assert_eq!(parse("a{inv}.zip").with_ext(""), "a{inv}");
+        let d = TaggedName::parse("フォルダ{pj}", true).unwrap();
+        assert_eq!(d.with_ext(".rar"), "フォルダ{pj}.rar");
     }
 
     #[test]

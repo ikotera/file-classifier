@@ -46,39 +46,52 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(dir)? {
         let Ok(item) = item else { continue };
-        let os_name = item.file_name();
-        let lossy = os_name.to_string_lossy();
-        if lossy.starts_with('.') {
+        if item.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
         let Ok(meta) = item.metadata() else { continue }; // DirEntry::metadata は lstat 相当
-        let kind = if meta.is_dir() {
-            EntryKind::Dir
-        } else if meta.file_type().is_symlink() {
-            EntryKind::Symlink
-        } else {
-            EntryKind::File
-        };
-        let (display_name, tags) = match os_name
-            .to_str()
-            .and_then(|n| TaggedName::parse(n, kind == EntryKind::Dir))
-        {
-            Some(parsed) => (format!("{}{}", parsed.base, parsed.ext), parsed.tags),
-            None => (lossy.to_string(), Vec::new()),
-        };
-        entries.push(Entry {
-            path: item.path(),
-            name: lossy.into_owned(),
-            display_name,
-            tags,
-            kind,
-            size: (kind != EntryKind::Dir).then_some(meta.len()),
-            modified: meta.modified().ok(),
-            auto_tag: kind == EntryKind::Dir && crate::autotag::is_enabled(&item.path()),
-        });
+        entries.push(make_entry(item.path(), &meta));
     }
     entries.sort_by_cached_key(|e| (e.display_name.to_lowercase(), e.name.clone()));
     Ok(entries)
+}
+
+/// 1つのパスの情報（Spotlight の検索結果など、一覧以外から得たパスに使う）。読めなければ `None`。
+pub fn entry_for(path: &Path) -> Option<Entry> {
+    let meta = path.symlink_metadata().ok()?;
+    Some(make_entry(path.to_owned(), &meta))
+}
+
+fn make_entry(path: PathBuf, meta: &std::fs::Metadata) -> Entry {
+    let kind = if meta.is_dir() {
+        EntryKind::Dir
+    } else if meta.file_type().is_symlink() {
+        EntryKind::Symlink
+    } else {
+        EntryKind::File
+    };
+    let lossy = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (display_name, tags) = match path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| TaggedName::parse(n, kind == EntryKind::Dir))
+    {
+        Some(parsed) => (format!("{}{}", parsed.base, parsed.ext), parsed.tags),
+        None => (lossy.clone(), Vec::new()),
+    };
+    Entry {
+        auto_tag: kind == EntryKind::Dir && crate::autotag::is_enabled(&path),
+        path,
+        name: lossy,
+        display_name,
+        tags,
+        kind,
+        size: (kind != EntryKind::Dir).then_some(meta.len()),
+        modified: meta.modified().ok(),
+    }
 }
 
 /// バイト数を人が読みやすい形にする（Finder と同じ 1000 進）。
@@ -125,6 +138,12 @@ mod tests {
         assert!(!list[2].auto_tag);
         crate::autotag::enable(&r.join("dir{pj}")).unwrap();
         assert!(list_dir(r).unwrap()[2].auto_tag);
+        let e = entry_for(&r.join("b{inv_y2026}.pdf")).unwrap();
+        assert_eq!(
+            (e.display_name.as_str(), e.tags.len(), e.size),
+            ("b.pdf", 2, Some(5))
+        );
+        assert!(entry_for(&r.join("nope")).is_none());
     }
 
     #[test]

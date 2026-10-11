@@ -49,12 +49,24 @@ impl Query {
         self.words.is_empty() && self.tags.is_empty()
     }
 
-    pub fn matches(&self, entry: &Entry) -> bool {
-        let tags_ok = self
-            .tags
+    /// 名前の条件の語（`#タグ` を除く）。Spotlight の内容検索に渡す（R-021）。
+    pub fn text_terms(input: &str) -> String {
+        input
+            .split_whitespace()
+            .filter(|w| !w.starts_with('#') && !w.starts_with('＃'))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// タグの条件だけを満たすか（内容検索の結果を絞り込むのに使う）。
+    pub fn matches_tags(&self, entry: &Entry) -> bool {
+        self.tags
             .iter()
-            .all(|q| entry.tags.iter().any(|t| t.matches(q)));
-        if !tags_ok {
+            .all(|q| entry.tags.iter().any(|t| t.matches(q)))
+    }
+
+    pub fn matches(&self, entry: &Entry) -> bool {
+        if !self.matches_tags(entry) {
             return false;
         }
         if self.words.is_empty() {
@@ -145,6 +157,7 @@ mod tests {
         assert_eq!(q.tags.len(), 2);
         assert!(Query::parse("#Bad").is_err());
         assert!(Query::parse("  # ").unwrap().is_empty());
+        assert_eq!(Query::text_terms("請求 #inv 2026 ＃r08"), "請求 2026");
     }
 
     #[test]

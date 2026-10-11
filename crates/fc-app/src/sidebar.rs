@@ -17,7 +17,7 @@ use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::Theme;
 use crate::workspace::{Dialog, KeySlot, ROW_HEIGHT, Workspace, shortcut_label, tag_chip};
 
-const SIDEBAR_WIDTH: f32 = 230.0;
+pub(crate) const SIDEBAR_WIDTH: f32 = 230.0;
 
 impl Workspace {
     pub(crate) fn render_sidebar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {

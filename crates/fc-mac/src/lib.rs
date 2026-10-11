@@ -1,5 +1,6 @@
 //! macOS 固有の処理（ゴミ箱、既定アプリで開く、クリップボード等）を置く（PLAN.md §9.1）。
 
+pub mod archive;
 pub mod finder_ext;
 
 use std::io;
@@ -177,6 +178,113 @@ pub fn quicklook_thumbnail(
     }
 }
 
+/// Spotlight でファイルの内容（と名前・メタデータ）を検索する（R-021）。`root` の下だけを探す。
+/// Spotlight の索引が無い場所（多くの SMB 共有、除外設定したフォルダ）では何も見つからない。
+pub fn spotlight_search(
+    root: &Path,
+    text: &str,
+    limit: usize,
+) -> io::Result<Vec<std::path::PathBuf>> {
+    use std::io::{BufRead, BufReader};
+    let mut child = Command::new("/usr/bin/mdfind")
+        .arg("-onlyin")
+        .arg(root)
+        .arg(text)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("mdfind の出力を読めません"))?;
+    let paths: Vec<std::path::PathBuf> = BufReader::new(stdout)
+        .lines()
+        .map_while(Result::ok)
+        .take(limit)
+        .map(std::path::PathBuf::from)
+        .collect();
+    // 上限で読むのをやめたら、残りの出力を待たずに終わらせる
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(paths)
+}
+
+/// 複数ファイルの Quick Look のサムネイルをまとめて作る（アイコン表示用。R-020）。
+/// `qlmanage` の起動は1回あたり約 0.15 秒かかるため、まとめて渡す（20件で約 0.7 秒）。
+/// 結果は入力と同じ順で、作れなかった物は `None`。キャッシュは [`quicklook_thumbnail`] と共通。
+pub fn quicklook_thumbnails(
+    paths: &[std::path::PathBuf],
+    max_px: u32,
+    cache_dir: &Path,
+) -> Vec<Option<std::path::PathBuf>> {
+    use std::collections::HashSet;
+    let targets: Vec<Option<std::path::PathBuf>> = paths
+        .iter()
+        .map(|p| thumbnail_cache_path(p, max_px, cache_dir).ok())
+        .collect();
+    let mut todo: Vec<usize> = (0..paths.len())
+        .filter(|&i| targets[i].as_ref().is_some_and(|t| !t.is_file()))
+        .collect();
+    // qlmanage は出力先に「元の名前.png」で書くため、同じ名前が重ならない組に分けて実行する
+    while !todo.is_empty() {
+        let mut names = HashSet::new();
+        let (batch, rest): (Vec<usize>, Vec<usize>) = todo
+            .iter()
+            .partition(|&&i| names.insert(paths[i].file_name().map(|n| n.to_owned())));
+        todo = rest;
+        let out = cache_dir.join(format!(".batch-{}", std::process::id()));
+        if std::fs::create_dir_all(&out).is_err() {
+            break;
+        }
+        let _ = Command::new("/usr/bin/qlmanage")
+            .arg("-t")
+            .arg("-s")
+            .arg(max_px.to_string())
+            .arg("-o")
+            .arg(&out)
+            .args(batch.iter().map(|&i| &paths[i]))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        for &i in &batch {
+            let (Some(name), Some(target)) = (paths[i].file_name(), &targets[i]) else {
+                continue;
+            };
+            let mut png_name = name.to_os_string();
+            png_name.push(".png");
+            if let Some(dir) = target.parent() {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::rename(out.join(png_name), target);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&out);
+    }
+    targets
+        .into_iter()
+        .map(|t| t.filter(|t| t.is_file()))
+        .collect()
+}
+
+/// サムネイルのキャッシュ上の置き場所。[`quicklook_thumbnail`] と同じ決め方（パス・サイズ・変更日・大きさ）。
+fn thumbnail_cache_path(
+    path: &Path,
+    max_px: u32,
+    cache_dir: &Path,
+) -> io::Result<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(path)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (path, meta.len(), meta.modified().ok(), max_px).hash(&mut hasher);
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("名前がありません"))?;
+    let mut png_name = name.to_os_string();
+    png_name.push(".png");
+    Ok(cache_dir
+        .join(format!("{:016x}", hasher.finish()))
+        .join(png_name))
+}
+
 /// Quick Look のサムネイルの置き場所（`~/Library/Caches/file-classifier/quicklook`）。
 pub fn thumbnail_cache_dir() -> std::path::PathBuf {
     std::env::var_os("HOME")
@@ -218,6 +326,44 @@ mod tests {
         assert_eq!(
             quicklook_thumbnail(&file, 256, &base.join("cache")).unwrap(),
             png
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn spotlight_runs() {
+        // 索引の状態は環境次第なので、件数ではなく実行できることと上限だけを確かめる
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let found = spotlight_search(&home, "kMDItemFSName == '*.txt'", 3).unwrap();
+        assert!(found.len() <= 3);
+    }
+
+    #[test]
+    fn batch_thumbnails() {
+        let base = std::env::temp_dir().join(format!("fc-qlb-test-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        std::fs::create_dir_all(base.join("b")).unwrap();
+        // 別フォルダの同じ名前も、それぞれ作られる
+        let files = [
+            base.join("a/同名.txt"),
+            base.join("b/同名.txt"),
+            base.join("a/x.txt"),
+        ];
+        for f in &files {
+            std::fs::write(f, "x").unwrap();
+        }
+        let thumbs = quicklook_thumbnails(&files, 128, &base.join("cache"));
+        assert_eq!(thumbs.len(), 3);
+        assert!(
+            thumbs
+                .iter()
+                .all(|t| t.as_ref().is_some_and(|p| p.is_file()))
+        );
+        assert_ne!(thumbs[0], thumbs[1]);
+        // 単体の関数とキャッシュを共有する
+        assert_eq!(
+            quicklook_thumbnail(&files[2], 128, &base.join("cache")).ok(),
+            thumbs[2]
         );
         std::fs::remove_dir_all(&base).unwrap();
     }
