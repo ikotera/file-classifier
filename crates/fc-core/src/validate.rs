@@ -30,6 +30,8 @@ pub enum NameProblem {
     ControlChar,
     TrailingSpaceOrDot,
     Reserved,
+    /// Windows から見たパス全体が長すぎる（UTF-16 単位）。リネーム計画で付ける警告。
+    PathTooLong(usize),
 }
 
 impl fmt::Display for NameProblem {
@@ -52,6 +54,9 @@ impl fmt::Display for NameProblem {
             Self::ControlChar => write!(f, "制御文字を含みます"),
             Self::TrailingSpaceOrDot => write!(f, "スペースかピリオドで終わっています"),
             Self::Reserved => write!(f, "Windows の予約名です"),
+            Self::PathTooLong(n) => {
+                write!(f, "Windows から見たパスが長すぎます（{n} 文字。上限 260）")
+            }
         }
     }
 }

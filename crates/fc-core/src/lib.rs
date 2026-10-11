@@ -2,9 +2,28 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+pub mod autotag;
+pub mod config;
+pub mod exclude;
+pub mod exec;
 pub mod filename;
+pub mod journal;
+pub mod plan;
 pub mod tag;
 pub mod validate;
+pub mod vocab;
 
 pub use filename::TaggedName;
 pub use tag::{KindResolver, TagKind, TagName};
+
+#[cfg(test)]
+mod test_util {
+    /// 名前が `.` で始まらない一時フォルダ。tempfile の既定（`.tmpXXXX`）は隠し項目として
+    /// 対象外になるため使わない。
+    pub fn tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("fc-test-")
+            .tempdir()
+            .unwrap()
+    }
+}

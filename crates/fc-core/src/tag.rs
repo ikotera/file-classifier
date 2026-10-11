@@ -6,8 +6,9 @@ use std::fmt;
 /// 推奨するタグ名の最大文字数（R-014）。超えても使えるが注意を出す。
 pub const RECOMMENDED_MAX_LEN: usize = 5;
 
-/// 令和元年の前年。令和 N 年 = 西暦 `REIWA_OFFSET + N` 年。
-const REIWA_OFFSET: u16 = 2018;
+/// 和暦タグの接頭辞・元年の前年・最終年（Q8: 令和 `r`・平成 `h`・昭和 `s` に限定）。
+/// 元号 N 年 = 西暦（元年の前年 + N）年。令和は継続中のため2桁の上限まで認める。
+const ERAS: [(&str, u16, u16); 3] = [("r", 2018, 99), ("h", 1988, 31), ("s", 1925, 64)];
 
 /// 規則（`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`）を満たすことが保証されたタグ名。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -80,20 +81,26 @@ impl TagName {
         self.0.len() > RECOMMENDED_MAX_LEN
     }
 
-    /// 日付タグなら西暦年を返す。`y2026` → 2026、`r08` → 2026（R-008）。
+    /// 日付タグなら西暦年を返す。`y2026` → 2026、`r08` → 2026、`h31` → 2019、`s64` → 1989（R-008）。
+    /// 元号の範囲外（`h32`、`s65`、`r0` 等）は日付ではなく通常のタグとして扱う。
     pub fn year(&self) -> Option<u16> {
         let (prefix, digits) = self.0.split_at(1);
         if !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        match (prefix, digits.len()) {
-            ("y", 4) => digits.parse().ok(),
-            ("r", 1 | 2) => match digits.parse::<u16>() {
-                Ok(n) if n >= 1 => Some(REIWA_OFFSET + n),
-                _ => None,
-            },
-            _ => None,
+        if prefix == "y" {
+            return if digits.len() == 4 {
+                digits.parse().ok()
+            } else {
+                None
+            };
         }
+        if !matches!(digits.len(), 1 | 2) {
+            return None;
+        }
+        let n: u16 = digits.parse().ok()?;
+        let &(_, offset, last) = ERAS.iter().find(|(p, _, _)| *p == prefix)?;
+        (1..=last).contains(&n).then_some(offset + n)
     }
 
     /// 日付タグか（書式で自動判定。§5.4）。
@@ -226,7 +233,14 @@ mod tests {
         assert_eq!(t("r123").year(), None);
         assert_eq!(t("y26").year(), None);
         assert_eq!(t("y2026a").year(), None);
-        assert_eq!(t("h30").year(), None);
+        assert_eq!(t("h1").year(), Some(1989));
+        assert_eq!(t("h31").year(), Some(2019));
+        assert_eq!(t("h32").year(), None);
+        assert_eq!(t("s64").year(), Some(1989));
+        assert_eq!(t("s01").year(), Some(1926));
+        assert_eq!(t("s65").year(), None);
+        assert_eq!(t("t10").year(), None);
+        assert_eq!(t("r99").year(), Some(2117));
     }
 
     #[test]
@@ -234,6 +248,8 @@ mod tests {
         assert!(t("y2026").matches(&t("r08")));
         assert!(t("r8").matches(&t("r08")));
         assert!(!t("y2025").matches(&t("r08")));
+        assert!(t("h31").matches(&t("r1")));
+        assert!(t("s64").matches(&t("h01")));
         assert!(t("inv").matches(&t("inv")));
         assert!(!t("inv").matches(&t("pj")));
     }

@@ -1,0 +1,355 @@
+//! 計画の実行、取り消し、再試行（PLAN.md §6.2）。
+//!
+//! - 衝突した件は実行せず、失敗として記録して残りを続ける。
+//! - 取り消しは操作で成功したリネームを逆順に戻す。分割実行の上限はかけない。
+//! - 再試行は操作で失敗した件（その後の再試行で成功した件を除く）をもう一度実行する。
+
+use std::fmt;
+use std::io;
+use std::path::Path;
+
+use crate::journal::{Journal, OpSummary, Record, new_op_id, now_secs};
+use crate::plan::{Plan, PlanItem, SkipReason, same_file};
+
+/// 実行結果。
+#[derive(Debug, Default)]
+pub struct Outcome {
+    /// 記録した操作 ID。実行する件が無ければ `None`。
+    pub op_id: Option<String>,
+    pub done: Vec<PlanItem>,
+    pub failed: Vec<(PlanItem, String)>,
+    /// 分割実行の上限で実行しなかった件数。
+    pub remaining: usize,
+}
+
+/// 計画の実行可能な件を実行する。`limit` は分割実行の上限。
+pub fn execute(plan: &Plan, journal: &Journal, limit: Option<usize>) -> io::Result<Outcome> {
+    run(plan, journal, limit, None, None)
+}
+
+fn run(
+    plan: &Plan,
+    journal: &Journal,
+    limit: Option<usize>,
+    undo_of: Option<String>,
+    retry_of: Option<String>,
+) -> io::Result<Outcome> {
+    let ready: Vec<&PlanItem> = plan.ready().collect();
+    let take = limit.map_or(ready.len(), |l| l.min(ready.len()));
+    let mut outcome = Outcome {
+        remaining: ready.len() - take,
+        ..Outcome::default()
+    };
+    if take == 0 {
+        return Ok(outcome);
+    }
+    let id = new_op_id(&journal.ops()?);
+    journal.append(&Record::Op {
+        id: id.clone(),
+        time: now_secs(),
+        description: plan.description.clone(),
+        undo_of,
+        retry_of,
+    })?;
+    for item in ready.into_iter().take(take) {
+        let result = rename(&item.from, &item.to);
+        journal.append(&Record::Rename {
+            op: id.clone(),
+            from: item.from.clone(),
+            to: item.to.clone(),
+            error: result.as_ref().err().map(ToString::to_string),
+        })?;
+        match result {
+            Ok(()) => outcome.done.push(item.clone()),
+            Err(e) => outcome.failed.push((item.clone(), e.to_string())),
+        }
+    }
+    outcome.op_id = Some(id);
+    Ok(outcome)
+}
+
+/// 上書きしないリネーム。直前に変更後の名前の有無を調べる。
+fn rename(from: &Path, to: &Path) -> Result<(), RenameError> {
+    if to.symlink_metadata().is_ok() && !same_file(from, to) {
+        return Err(RenameError::Exists);
+    }
+    std::fs::rename(from, to).map_err(|e| match e.kind() {
+        io::ErrorKind::CrossesDevices => RenameError::CrossDevice,
+        _ => RenameError::Io(e),
+    })
+}
+
+#[derive(Debug)]
+enum RenameError {
+    Exists,
+    CrossDevice,
+    Io(io::Error),
+}
+
+impl fmt::Display for RenameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exists => write!(f, "同じ名前のファイルが既にあります"),
+            // コピー＋削除による別ボリュームへの移動は S4 で対応する
+            Self::CrossDevice => write!(f, "別のボリュームへの移動には未対応です"),
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// 取り消し・再試行の対象を選べなかった理由。
+#[derive(Debug)]
+pub enum SelectError {
+    Io(io::Error),
+    NotFound(String),
+    NothingToDo,
+    AlreadyUndone(String),
+}
+
+impl fmt::Display for SelectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "ジャーナルを読めません: {e}"),
+            Self::NotFound(id) => write!(f, "操作 {id} は記録にありません"),
+            Self::NothingToDo => write!(f, "対象の操作がありません"),
+            Self::AlreadyUndone(id) => write!(f, "操作 {id} は取り消し済みです"),
+        }
+    }
+}
+
+impl std::error::Error for SelectError {}
+
+impl From<io::Error> for SelectError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// 取り消しの計画を作る。`op_id` が無ければ、取り消していない最後の操作を選ぶ。
+pub fn plan_undo(journal: &Journal, op_id: Option<&str>) -> Result<(Plan, String), SelectError> {
+    let ops = journal.ops()?;
+    let undone = |id: &str| ops.iter().any(|o| o.undo_of.as_deref() == Some(id));
+    let target = match op_id {
+        Some(id) => {
+            let op = find(&ops, id)?;
+            if undone(id) {
+                return Err(SelectError::AlreadyUndone(id.to_owned()));
+            }
+            op
+        }
+        None => ops
+            .iter()
+            .rev()
+            .find(|o| o.undo_of.is_none() && !o.succeeded.is_empty() && !undone(&o.id))
+            .ok_or(SelectError::NothingToDo)?,
+    };
+    let items = target
+        .succeeded
+        .iter()
+        .rev()
+        .map(|(from, to)| reverse_item(to, from))
+        .collect();
+    let plan = Plan {
+        description: format!("取り消し: {}", target.description),
+        items,
+        unchanged: 0,
+    };
+    Ok((plan, target.id.clone()))
+}
+
+/// 取り消しを実行する。
+pub fn undo(journal: &Journal, op_id: Option<&str>) -> Result<(Plan, Outcome), SelectError> {
+    let (plan, target) = plan_undo(journal, op_id)?;
+    let outcome = run(&plan, journal, None, Some(target), None)?;
+    Ok((plan, outcome))
+}
+
+/// 再試行の計画を作る。`op_id` が無ければ、未解決の失敗がある最後の操作を選ぶ。
+pub fn plan_retry(journal: &Journal, op_id: Option<&str>) -> Result<(Plan, String), SelectError> {
+    let ops = journal.ops()?;
+    let pending = |op: &OpSummary| -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+        let resolved: Vec<_> = ops
+            .iter()
+            .filter(|o| o.retry_of.as_deref() == Some(&op.id))
+            .flat_map(|o| o.succeeded.iter())
+            .collect();
+        op.failed
+            .iter()
+            .map(|(f, t, _)| (f.clone(), t.clone()))
+            .filter(|pair| !resolved.contains(&pair))
+            .collect()
+    };
+    let target = match op_id {
+        Some(id) => find(&ops, id)?,
+        None => ops
+            .iter()
+            .rev()
+            .find(|o| o.retry_of.is_none() && !pending(o).is_empty())
+            .ok_or(SelectError::NothingToDo)?,
+    };
+    let items = pending(target)
+        .iter()
+        .map(|(from, to)| reverse_item(from, to))
+        .collect();
+    let plan = Plan {
+        description: format!("再試行: {}", target.description),
+        items,
+        unchanged: 0,
+    };
+    Ok((plan, target.id.clone()))
+}
+
+/// 再試行を実行する。
+pub fn retry(
+    journal: &Journal,
+    op_id: Option<&str>,
+    limit: Option<usize>,
+) -> Result<(Plan, Outcome), SelectError> {
+    let (plan, target) = plan_retry(journal, op_id)?;
+    let outcome = run(&plan, journal, limit, None, Some(target))?;
+    Ok((plan, outcome))
+}
+
+fn find<'a>(ops: &'a [OpSummary], id: &str) -> Result<&'a OpSummary, SelectError> {
+    ops.iter()
+        .find(|o| o.id == id)
+        .ok_or_else(|| SelectError::NotFound(id.to_owned()))
+}
+
+/// `from → to` の1件を、現在のファイルの状態で検証して作る。
+fn reverse_item(from: &Path, to: &Path) -> PlanItem {
+    let skip = if from.symlink_metadata().is_err() {
+        Some(SkipReason::Missing)
+    } else if to.symlink_metadata().is_ok() && !same_file(from, to) {
+        Some(SkipReason::Collision)
+    } else {
+        None
+    };
+    PlanItem {
+        from: from.to_owned(),
+        to: to.to_owned(),
+        issues: Vec::new(),
+        skip,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::plan::{Planner, Request};
+    use crate::tag::TagName;
+    use crate::test_util::tempdir;
+    use crate::vocab::Vocabulary;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn add(root: &Path, files: &[&str], tag: &str) -> Plan {
+        let config = Config::default();
+        let vocab = Vocabulary::default();
+        let targets: Vec<PathBuf> = files.iter().map(|f| root.join(f)).collect();
+        Planner::new(&config, &vocab, &root.join("data")).plan(&Request::AddTags {
+            targets,
+            tags: vec![TagName::new(tag).unwrap()],
+        })
+    }
+
+    #[test]
+    fn execute_and_undo_restores_bytes() {
+        let tmp = tempdir();
+        let root = tmp.path().join("files");
+        fs::create_dir(&root).unwrap();
+        let nfd = "か\u{3099}いド.pdf";
+        for f in [nfd, "b.txt"] {
+            fs::write(root.join(f), "").unwrap();
+        }
+        let before = listing(&root);
+        let journal = Journal::new(tmp.path().join("journal.jsonl"));
+
+        let outcome = execute(&add(&root, &[nfd, "b.txt"], "inv"), &journal, None).unwrap();
+        assert_eq!(outcome.done.len(), 2);
+        assert_eq!(listing(&root), ["b{inv}.txt", "か\u{3099}いド{inv}.pdf"]);
+
+        let (_, outcome) = undo(&journal, None).unwrap();
+        assert_eq!(outcome.done.len(), 2);
+        assert_eq!(listing(&root), before);
+        // 2回目は対象なし
+        assert!(matches!(
+            undo(&journal, None),
+            Err(SelectError::NothingToDo)
+        ));
+    }
+
+    #[test]
+    fn batch_limit_and_rerun() {
+        let tmp = tempdir();
+        let root = tmp.path();
+        for f in ["a", "b", "c"] {
+            fs::write(root.join(f), "").unwrap();
+        }
+        let journal = Journal::new(root.join("data/journal.jsonl"));
+        let outcome = execute(&add(root, &["a", "b", "c"], "x"), &journal, Some(2)).unwrap();
+        assert_eq!((outcome.done.len(), outcome.remaining), (2, 1));
+        // 同じ要求を計画し直すと、済んだ件は変更なしになる（ジャーナルのある data は除外）
+        let plan = add(root, &["a{x}", "b{x}", "c"], "x");
+        assert_eq!((plan.ready_count(), plan.unchanged), (1, 2));
+    }
+
+    #[test]
+    fn collision_at_execution_is_recorded_and_retried() {
+        let tmp = tempdir();
+        let root = tmp.path();
+        fs::write(root.join("a"), "").unwrap();
+        let journal = Journal::new(root.join("data/journal.jsonl"));
+        let plan = add(root, &["a"], "x");
+        // 計画後に同名ファイルができた
+        fs::write(root.join("a{x}"), "other").unwrap();
+        let outcome = execute(&plan, &journal, None).unwrap();
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(fs::read_to_string(root.join("a{x}")).unwrap(), "other"); // 上書きしない
+
+        fs::remove_file(root.join("a{x}")).unwrap();
+        let (_, outcome) = retry(&journal, None, None).unwrap();
+        assert_eq!(outcome.done.len(), 1);
+        assert!(matches!(
+            retry(&journal, None, None),
+            Err(SelectError::NothingToDo)
+        ));
+    }
+
+    #[test]
+    fn undo_skips_items_changed_since() {
+        let tmp = tempdir();
+        let root = tmp.path();
+        fs::write(root.join("a"), "").unwrap();
+        fs::write(root.join("b"), "").unwrap();
+        let journal = Journal::new(root.join("data/journal.jsonl"));
+        let op = execute(&add(root, &["a", "b"], "x"), &journal, None)
+            .unwrap()
+            .op_id
+            .unwrap();
+        fs::remove_file(root.join("a{x}")).unwrap();
+        let (plan, outcome) = undo(&journal, Some(&op)).unwrap();
+        assert_eq!(outcome.done.len(), 1);
+        assert_eq!(
+            plan.items
+                .iter()
+                .filter(|i| i.skip == Some(SkipReason::Missing))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            undo(&journal, Some(&op)),
+            Err(SelectError::AlreadyUndone(_))
+        ));
+    }
+}
