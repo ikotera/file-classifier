@@ -44,7 +44,7 @@ impl From<KindName> for TagKind {
 }
 
 /// 検証済みの語彙。
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Vocabulary {
     tags: HashMap<TagName, TagInfo>,
     aliases: HashMap<String, TagName>,

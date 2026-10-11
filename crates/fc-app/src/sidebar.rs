@@ -1,0 +1,372 @@
+//! 左ペイン: 登録済の移動先フォルダとタグ（ショートカット付き）、場所（R-001〜R-003）。
+//!
+//! - フォルダアイコンのクリック: そのフォルダを右ペインに表示する（R-003）。
+//! - フォルダ名のクリック: 右ペインの選択項目をそのフォルダへ移動する（R-002）。
+//! - タグ名のクリック: 選択項目にタグを付ける。「−」で外す（Q7: 付与と削除は別の操作）。
+
+use std::path::Path;
+
+use fc_core::TaggedName;
+use gpui::{
+    AppContext, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+};
+
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::theme::Theme;
+use crate::workspace::{Dialog, ROW_HEIGHT, Workspace, shortcut_label, tag_chip};
+
+const SIDEBAR_WIDTH: f32 = 230.0;
+
+impl Workspace {
+    pub(crate) fn render_sidebar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = |label: &'static str, plus: gpui::Stateful<gpui::Div>| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .pt_2()
+                .pb_1()
+                .child(div().text_xs().text_color(theme.fg_muted).child(label))
+                .child(plus)
+        };
+        let plus = |id: &'static str| {
+            div()
+                .id(id)
+                .px_1()
+                .rounded_sm()
+                .text_sm()
+                .text_color(theme.fg_muted)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .child("＋")
+        };
+        let badge = |text: String| {
+            div()
+                .px_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .flex_shrink_0()
+                .child(text)
+        };
+
+        let mut pane = div()
+            .id("sidebar")
+            .flex()
+            .flex_col()
+            .w(px(SIDEBAR_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .bg(theme.sidebar_bg)
+            .border_r_1()
+            .border_color(theme.border)
+            .px_2()
+            .pb_2();
+
+        // 移動先フォルダ
+        pane = pane.child(header(
+            "移動先フォルダ",
+            plus("add-folder")
+                .on_click(cx.listener(|this, _, _, cx| this.register_selected_folders(cx))),
+        ));
+        if self.registry.folders.is_empty() {
+            pane = pane.child(hint("右ペインでフォルダを選んで ＋", theme));
+        }
+        for (ix, f) in self.registry.folders.iter().enumerate() {
+            let path = f.path.clone();
+            let nav = path.clone();
+            let active = path == self.current;
+            let missing = !path.is_dir();
+            pane =
+                pane.child(
+                    div()
+                        .id(("folder", ix))
+                        .group("row")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_1()
+                        .h(px(ROW_HEIGHT))
+                        .rounded_md()
+                        .text_sm()
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(theme.selection_unfocused))
+                        .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
+                        .child(
+                            div()
+                                .id(("folder-open", ix))
+                                .flex_shrink_0()
+                                .child("📁")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    window.focus(&this.focus);
+                                    this.navigate(nav.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(if missing { theme.fg_muted } else { theme.fg })
+                                .child(folder_label(&path)),
+                        )
+                        .when_some(f.key.clone(), |d, k| d.child(badge(shortcut_label(&k))))
+                        .child(remove_button(("unregister-folder", ix), theme).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.registry.folders.remove(ix);
+                                this.save_registry(cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.focus);
+                            this.move_to(path.clone(), window, cx);
+                        })),
+                );
+        }
+
+        // タグ
+        pane = pane.child(header(
+            "タグ",
+            plus("add-tag")
+                .on_click(cx.listener(|this, _, window, cx| this.open_add_tag(window, cx))),
+        ));
+        if self.registry.tags.is_empty() {
+            pane = pane.child(hint("＋ でタグを登録", theme));
+        }
+        for (ix, t) in self.registry.tags.iter().enumerate() {
+            let add = t.name.clone();
+            let remove = t.name.clone();
+            let label = self.vocab.get(&t.name).and_then(|i| i.label.clone());
+            pane = pane.child(
+                div()
+                    .id(("tag", ix))
+                    .group("row")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .h(px(ROW_HEIGHT))
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .child(tag_chip(&t.name, &self.vocab, theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.fg_muted)
+                            .child(label.unwrap_or_default()),
+                    )
+                    .when_some(t.add_key.clone(), |d, k| d.child(badge(shortcut_label(&k))))
+                    .child(
+                        div()
+                            .id(("tag-remove", ix))
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(theme.fg_muted)
+                            .hover(|s| s.bg(theme.border))
+                            .child("−")
+                            .when_some(t.remove_key.clone(), |d, k| d.child(shortcut_label(&k)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&this.focus);
+                                this.remove_tags(vec![remove.clone()], window, cx);
+                            })),
+                    )
+                    .child(
+                        remove_button(("unregister-tag", ix), theme).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.registry.tags.remove(ix);
+                                this.save_registry(cx);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus);
+                        this.add_tags(vec![add.clone()], window, cx);
+                    })),
+            );
+        }
+
+        // 場所（登録とは別に、移動のための入口）
+        pane = pane.child(
+            div()
+                .px_2()
+                .pt_3()
+                .pb_1()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .child("場所"),
+        );
+        for (ix, (label, path)) in self.places.iter().enumerate() {
+            let active = *path == self.current;
+            let path = path.clone();
+            pane = pane.child(
+                div()
+                    .id(("place", ix))
+                    .px_2()
+                    .h(px(ROW_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .text_sm()
+                    .truncate()
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(theme.selection_unfocused))
+                    .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
+                    .child(label.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus);
+                        this.navigate(path.clone(), cx);
+                    })),
+            );
+        }
+        pane
+    }
+
+    /// 右ペインで選択中のフォルダを登録する。フォルダを選んでいなければ表示中のフォルダを登録する。
+    fn register_selected_folders(&mut self, cx: &mut Context<Self>) {
+        let mut dirs: Vec<_> = self
+            .tree
+            .selection()
+            .iter()
+            .filter(|e| e.is_dir())
+            .map(|e| e.path.clone())
+            .collect();
+        if dirs.is_empty() {
+            dirs.push(self.current.clone());
+        }
+        let added = dirs
+            .into_iter()
+            .filter(|d| self.registry.add_folder(d.clone()))
+            .count();
+        self.save_registry(cx);
+        self.set_message(
+            format!("移動先フォルダを {added} 件登録しました"),
+            false,
+            cx,
+        );
+    }
+
+    fn open_add_tag(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let theme = Theme::for_appearance(window.appearance());
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("タグ名（カンマ区切りで複数可）", cx);
+            input.colors = (
+                theme.fg,
+                theme.fg_muted,
+                theme.selection,
+                theme.selection.opacity(0.35),
+            );
+            input
+        });
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Submit => {
+                    let text = input.read(cx).content().to_owned();
+                    this.submit_tags(&text, window, cx);
+                }
+                TextInputEvent::Cancel => this.close_dialog(window, cx),
+            },
+        )
+        .detach();
+        window.focus(&input.read(cx).focus_handle(cx));
+        self.dialog = Some(Dialog::AddTag(input));
+        cx.notify();
+    }
+
+    /// 入力されたタグ名（語彙の別名も可）を登録する。不正な名前があれば何も登録しない。
+    fn submit_tags(&mut self, text: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let mut tags = Vec::new();
+        for word in text
+            .split([',', '、', ' '])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match self.vocab.resolve_input(word) {
+                Some(tag) => tags.push(tag),
+                None => {
+                    let reason = fc_core::TagName::new(word)
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_default();
+                    self.set_message(format!("タグ {word:?} は使えません: {reason}"), true, cx);
+                    return;
+                }
+            }
+        }
+        let long: Vec<String> = tags
+            .iter()
+            .filter(|t| t.exceeds_recommended_len())
+            .map(|t| t.to_string())
+            .collect();
+        let added = tags
+            .into_iter()
+            .filter(|t| self.registry.add_tag(t.clone()))
+            .count();
+        self.save_registry(cx);
+        self.close_dialog(window, cx);
+        let mut msg = format!("タグを {added} 件登録しました");
+        if !long.is_empty() {
+            msg += &format!("（{} は推奨の5文字を超えています）", long.join(", "));
+        }
+        self.set_message(msg, false, cx);
+    }
+}
+
+/// 登録済フォルダの表示名（タグを除いたフォルダ名）。
+fn folder_label(path: &Path) -> SharedString {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    match TaggedName::parse(&name, true) {
+        Some(p) => SharedString::from(p.base.to_owned()),
+        None => name.into(),
+    }
+}
+
+fn hint(text: &'static str, theme: &Theme) -> impl IntoElement {
+    div()
+        .px_2()
+        .py_1()
+        .text_xs()
+        .text_color(theme.fg_muted)
+        .child(text)
+}
+
+/// 行にマウスを載せたときだけ見える「×」（登録の解除）。
+fn remove_button(id: (&'static str, usize), theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_1()
+        .rounded_sm()
+        .text_xs()
+        .text_color(theme.fg_muted)
+        .invisible()
+        .group_hover("row", |s| s.visible())
+        .hover(|s| s.bg(theme.border))
+        .child("×")
+}

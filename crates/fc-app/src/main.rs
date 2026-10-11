@@ -2,6 +2,9 @@
 //!
 //! 起動: `file-classifier [フォルダ]`（省略時はホーム）。`FC_MEASURE=1` で初回描画までの時間を表示する。
 
+mod dialog;
+mod sidebar;
+mod text_input;
 mod theme;
 mod tree;
 mod workspace;
@@ -27,8 +30,14 @@ fn main() {
         .and_then(|p| std::path::absolute(p).ok())
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("/"));
-    let vocab = DataDir::locate()
-        .and_then(|d| d.load_vocabulary().map_err(|e| eprintln!("{e}")).ok())
+    let data = DataDir::locate().unwrap_or_else(|| DataDir::at("/tmp/file-classifier"));
+    let config = data
+        .load_config()
+        .map_err(|e| eprintln!("{e}"))
+        .unwrap_or_default();
+    let vocab = data
+        .load_vocabulary()
+        .map_err(|e| eprintln!("{e}"))
         .unwrap_or_default();
 
     measure(started, "args/vocab");
@@ -65,7 +74,7 @@ fn main() {
             },
             move |window, cx| {
                 measure(started, "window created");
-                let ws = cx.new(|cx| Workspace::new(start_dir, vocab, window, cx));
+                let ws = cx.new(|cx| Workspace::new(start_dir, config, vocab, data, window, cx));
                 measure(started, "workspace built");
                 ws
             },
@@ -88,6 +97,12 @@ fn measure(started: Instant, label: &str) {
 
 fn bind_keys(cx: &mut App) {
     use workspace::*;
+    text_input::bind_keys(cx);
+    let dialog = Some(DIALOG_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("enter", Confirm, dialog),
+        KeyBinding::new("escape", Dismiss, dialog),
+    ]);
     let ctx = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -104,5 +119,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-up", GoParent, ctx),
         KeyBinding::new("cmd-a", SelectAll, ctx),
         KeyBinding::new("cmd-r", Refresh, ctx),
+        KeyBinding::new("cmd-z", Undo, ctx),
+        KeyBinding::new("enter", Confirm, ctx),
+        KeyBinding::new("escape", Dismiss, ctx),
     ]);
 }

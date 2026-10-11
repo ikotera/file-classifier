@@ -1,0 +1,182 @@
+//! 左ペインに登録する移動先フォルダとタグ、そのショートカット（R-002〜R-004）。
+//!
+//! アプリが書き換えるため、手で編集する `config.toml` とは別の `sidebar.toml` に保存する。
+//! ショートカットは GPUI の書式（`1`、`shift-i`、`cmd-1` 等）の文字列で持ち、解釈は GUI 側で行う。
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::LoadError;
+use crate::tag::TagName;
+
+/// 移動先フォルダのショートカットの既定の割り当て順。
+const FOLDER_KEYS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+/// タグのショートカットの既定の割り当て順。削除は `shift-` を付ける（Q7: 付与と削除は別のキー）。
+const TAG_KEYS: &str = "asdfghjklqwertyuiopzxcvbnm";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Registry {
+    #[serde(default)]
+    pub folders: Vec<FolderEntry>,
+    #[serde(default)]
+    pub tags: Vec<TagEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderEntry {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagEntry {
+    pub name: TagName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_key: Option<String>,
+}
+
+impl Registry {
+    pub fn load(path: &Path) -> Result<Self, LoadError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).map_err(|e| LoadError::Toml(path.to_owned(), e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(LoadError::Io(path.to_owned(), e)),
+        }
+    }
+
+    /// 一時ファイルに書いてから置き換える（書き込み途中で壊れないように）。
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(tmp, path)
+    }
+
+    /// フォルダを登録する。登録済みなら何もしない。空いているキーを割り当てる。
+    pub fn add_folder(&mut self, path: PathBuf) -> bool {
+        if self.folders.iter().any(|f| f.path == path) {
+            return false;
+        }
+        let key = FOLDER_KEYS
+            .iter()
+            .find(|k| !self.key_in_use(k))
+            .map(|k| (*k).to_owned());
+        self.folders.push(FolderEntry { path, key });
+        true
+    }
+
+    /// タグを登録する。登録済みなら何もしない。空いている英字を付与、`shift-` 付きを削除に割り当てる。
+    pub fn add_tag(&mut self, name: TagName) -> bool {
+        if self.tags.iter().any(|t| t.name == name) {
+            return false;
+        }
+        let free = TAG_KEYS
+            .chars()
+            .map(String::from)
+            .find(|k| !self.key_in_use(k) && !self.key_in_use(&format!("shift-{k}")));
+        let (add_key, remove_key) = match free {
+            Some(k) => (Some(k.clone()), Some(format!("shift-{k}"))),
+            None => (None, None),
+        };
+        self.tags.push(TagEntry {
+            name,
+            add_key,
+            remove_key,
+        });
+        true
+    }
+
+    pub fn key_in_use(&self, key: &str) -> bool {
+        self.folders.iter().any(|f| f.key.as_deref() == Some(key))
+            || self
+                .tags
+                .iter()
+                .any(|t| t.add_key.as_deref() == Some(key) || t.remove_key.as_deref() == Some(key))
+    }
+
+    /// リネーム・移動の結果に合わせて登録済フォルダのパスを直す。変わったら `true`。
+    /// 登録済フォルダ自身やその祖先にタグを付けるとパスが変わるため。
+    pub fn apply_renames(&mut self, renames: &[(PathBuf, PathBuf)]) -> bool {
+        let mut changed = false;
+        for (from, to) in renames {
+            for f in &mut self.folders {
+                if let Ok(rest) = f.path.strip_prefix(from) {
+                    f.path = if rest.as_os_str().is_empty() {
+                        to.clone()
+                    } else {
+                        to.join(rest)
+                    };
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::tempdir;
+
+    fn t(s: &str) -> TagName {
+        TagName::new(s).unwrap()
+    }
+
+    #[test]
+    fn assigns_free_keys() {
+        let mut r = Registry::default();
+        assert!(r.add_folder("/a".into()));
+        assert!(!r.add_folder("/a".into()));
+        r.add_folder("/b".into());
+        assert_eq!(r.folders[1].key.as_deref(), Some("2"));
+        r.add_tag(t("inv"));
+        // 手で変えたキーは避ける
+        r.tags[0].add_key = Some("s".into());
+        r.tags[0].remove_key = Some("shift-s".into());
+        r.add_tag(t("pj"));
+        assert_eq!(
+            (
+                r.tags[1].add_key.as_deref(),
+                r.tags[1].remove_key.as_deref()
+            ),
+            (Some("a"), Some("shift-a"))
+        );
+        r.add_tag(t("tax"));
+        assert_eq!(r.tags[2].add_key.as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn save_and_load() {
+        let tmp = tempdir();
+        let path = tmp.path().join("sub/sidebar.toml");
+        assert_eq!(Registry::load(&path).unwrap(), Registry::default());
+        let mut r = Registry::default();
+        r.add_folder("/x/作業".into());
+        r.add_tag(t("inv"));
+        r.save(&path).unwrap();
+        assert_eq!(Registry::load(&path).unwrap(), r);
+        std::fs::write(&path, "[[tags]]\nname = \"Bad\"\n").unwrap();
+        assert!(Registry::load(&path).is_err());
+    }
+
+    #[test]
+    fn follows_renames() {
+        let mut r = Registry::default();
+        r.add_folder("/w/work/tax".into());
+        r.add_folder("/w/other".into());
+        assert!(r.apply_renames(&[("/w/work".into(), "/w/work{work}".into())]));
+        assert_eq!(r.folders[0].path, PathBuf::from("/w/work{work}/tax"));
+        assert!(r.apply_renames(&[("/w/other".into(), "/w/other{x}".into())]));
+        assert_eq!(r.folders[1].path, PathBuf::from("/w/other{x}"));
+        assert!(!r.apply_renames(&[("/zzz".into(), "/yyy".into())]));
+    }
+}

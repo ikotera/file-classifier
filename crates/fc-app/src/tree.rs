@@ -43,6 +43,31 @@ impl Tree {
         self.anchor = None;
     }
 
+    /// 読み直した内容で行を作り直す。`children` は展開していたフォルダとその中身（親が先）。
+    /// 選択とカーソルは、まだ存在する項目だけ引き継ぐ。
+    pub fn restore(
+        &mut self,
+        root: Vec<Entry>,
+        children: Vec<(PathBuf, Vec<Entry>)>,
+        selected: HashSet<PathBuf>,
+        cursor: Option<PathBuf>,
+    ) {
+        self.set_root(root);
+        for (dir, kids) in children {
+            if let Some(ix) = self.index_of(&dir) {
+                self.expand(ix);
+                self.insert_children(&dir, kids);
+            }
+        }
+        let existing: HashSet<&PathBuf> = self.rows.iter().map(|r| &r.entry.path).collect();
+        self.selected = selected
+            .into_iter()
+            .filter(|p| existing.contains(p))
+            .collect();
+        self.cursor = cursor.and_then(|p| self.index_of(&p));
+        self.anchor = self.cursor;
+    }
+
     pub fn len(&self) -> usize {
         self.rows.len()
     }
@@ -308,6 +333,32 @@ mod tests {
         assert_eq!(t.selection().len(), 2);
         t.select_all();
         assert_eq!(t.selection().len(), 3);
+    }
+
+    #[test]
+    fn restore_keeps_expansion_and_selection() {
+        let mut t = Tree::default();
+        let selected: HashSet<PathBuf> = ["/a/x", "/gone"].iter().map(PathBuf::from).collect();
+        t.restore(
+            vec![entry("/a", true), entry("/b", false)],
+            vec![
+                (PathBuf::from("/a"), vec![entry("/a/x", true)]),
+                (PathBuf::from("/a/x"), vec![entry("/a/x/z", false)]),
+            ],
+            selected,
+            Some(PathBuf::from("/a/x")),
+        );
+        assert_eq!(
+            names(&t),
+            [
+                (0, "a".into()),
+                (1, "x".into()),
+                (2, "z".into()),
+                (0, "b".into())
+            ]
+        );
+        assert_eq!(t.selection().len(), 1);
+        assert_eq!(t.cursor, Some(1));
     }
 
     #[test]

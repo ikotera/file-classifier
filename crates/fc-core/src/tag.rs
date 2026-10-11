@@ -123,6 +123,19 @@ impl fmt::Display for TagName {
     }
 }
 
+impl serde::Serialize for TagName {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for TagName {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::new(&s).map_err(|e| serde::de::Error::custom(format!("タグ {s:?}: {e}")))
+    }
+}
+
 impl std::str::FromStr for TagName {
     type Err = TagNameError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {

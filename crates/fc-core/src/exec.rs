@@ -1,6 +1,7 @@
 //! 計画の実行、取り消し、再試行（PLAN.md §6.2）。
 //!
 //! - 衝突した件は実行せず、失敗として記録して残りを続ける。
+//! - ボリュームをまたぐ移動はコピー＋削除で行う。
 //! - 取り消しは操作で成功したリネームを逆順に戻す。分割実行の上限はかけない。
 //! - 再試行は操作で失敗した件（その後の再試行で成功した件を除く）をもう一度実行する。
 
@@ -20,6 +21,16 @@ pub struct Outcome {
     pub failed: Vec<(PlanItem, String)>,
     /// 分割実行の上限で実行しなかった件数。
     pub remaining: usize,
+}
+
+impl Outcome {
+    /// 成功したリネームの（変更前, 変更後）。登録済フォルダのパスの追従に使う。
+    pub fn renames(&self) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+        self.done
+            .iter()
+            .map(|i| (i.from.clone(), i.to.clone()))
+            .collect()
+    }
 }
 
 /// 計画の実行可能な件を実行する。`limit` は分割実行の上限。
@@ -69,20 +80,22 @@ fn run(
 }
 
 /// 上書きしないリネーム。直前に変更後の名前の有無を調べる。
+/// ボリュームをまたぐ移動は、コピーしてから元を消す（[`crate::transfer`]）。
 fn rename(from: &Path, to: &Path) -> Result<(), RenameError> {
     if to.symlink_metadata().is_ok() && !same_file(from, to) {
         return Err(RenameError::Exists);
     }
-    std::fs::rename(from, to).map_err(|e| match e.kind() {
-        io::ErrorKind::CrossesDevices => RenameError::CrossDevice,
-        _ => RenameError::Io(e),
-    })
+    match std::fs::rename(from, to) {
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            crate::transfer::move_across(from, to).map_err(RenameError::Io)
+        }
+        other => other.map_err(RenameError::Io),
+    }
 }
 
 #[derive(Debug)]
 enum RenameError {
     Exists,
-    CrossDevice,
     Io(io::Error),
 }
 
@@ -90,8 +103,6 @@ impl fmt::Display for RenameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Exists => write!(f, "同じ名前のファイルが既にあります"),
-            // コピー＋削除による別ボリュームへの移動は S4 で対応する
-            Self::CrossDevice => write!(f, "別のボリュームへの移動には未対応です"),
             Self::Io(e) => write!(f, "{e}"),
         }
     }

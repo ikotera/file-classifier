@@ -7,6 +7,7 @@
 //! | `config.toml` | 設定（[`Config`]） |
 //! | `vocabulary.toml` | 語彙（[`crate::vocab::Vocabulary`]） |
 //! | `journal.jsonl` | リネーム記録（[`crate::journal::Journal`]） |
+//! | `sidebar.toml` | 左ペインの登録とショートカット（[`crate::registry::Registry`]。アプリが書き換える） |
 
 use std::fmt;
 use std::io;
@@ -78,6 +79,10 @@ impl DataDir {
 
     pub fn vocabulary_file(&self) -> PathBuf {
         self.0.join("vocabulary.toml")
+    }
+
+    pub fn registry_file(&self) -> PathBuf {
+        self.0.join("sidebar.toml")
     }
 
     pub fn journal_file(&self) -> PathBuf {

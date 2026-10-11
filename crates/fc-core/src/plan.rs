@@ -44,8 +44,15 @@ pub enum Request {
 
 impl Request {
     /// ジャーナルと画面に出す説明。
+    /// 完全なパスはジャーナルの各行に残るため、説明には名前だけを書く。
     pub fn describe(&self) -> String {
         let tags = |t: &[TagName]| t.iter().map(TagName::as_str).collect::<Vec<_>>().join(", ");
+        let name = |p: &Path| {
+            p.file_name().map_or_else(
+                || p.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
+        };
         match self {
             Self::AddTags { targets, tags: t } => {
                 format!("タグ付与 [{}]（{} 件）", tags(t), targets.len())
@@ -53,11 +60,11 @@ impl Request {
             Self::RemoveTags { targets, tags: t } => {
                 format!("タグ削除 [{}]（{} 件）", tags(t), targets.len())
             }
-            Self::Rename { target, base } => format!("名前変更 {} → {base}", target.display()),
+            Self::Rename { target, base } => format!("名前変更 {} → {base}", name(target)),
             Self::Move { targets, dest } => {
-                format!("移動 → {}（{} 件）", dest.display(), targets.len())
+                format!("移動 → {}（{} 件）", name(dest), targets.len())
             }
-            Self::ApplyAutoTags { dir } => format!("自動タグ適用 {}", dir.display()),
+            Self::ApplyAutoTags { dir } => format!("自動タグ適用 {}", name(dir)),
         }
     }
 }

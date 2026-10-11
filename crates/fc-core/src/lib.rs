@@ -10,7 +10,9 @@ pub mod filename;
 pub mod journal;
 pub mod listing;
 pub mod plan;
+pub mod registry;
 pub mod tag;
+pub mod transfer;
 pub mod validate;
 pub mod vocab;
 

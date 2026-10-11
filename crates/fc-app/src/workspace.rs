@@ -1,21 +1,33 @@
-//! メインウィンドウ: ツールバー、左ペイン（場所）、右ペイン（フォルダツリー）、ステータスバー。
+//! メインウィンドウ: ツールバー、左ペイン（登録済フォルダ・タグ・場所）、右ペイン（フォルダツリー）、
+//! ステータスバー、確認画面などのダイアログ。
 //!
 //! 無操作時に CPU を使わないよう、再描画（`cx.notify()`）は状態が変わったときだけ呼ぶ。
 //! ファイル監視も持たない（nohrs で起きたフィードバックループの教訓。PLAN.md §1.3）。
+//! アプリ内の操作の後は、展開状態と選択を保ったまま読み直す。
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use fc_core::config::{Config, DataDir};
+use fc_core::exec::{self, Outcome};
+use fc_core::journal::Journal;
 use fc_core::listing::{Entry, format_size, list_dir};
+use fc_core::plan::{Plan, Planner, Request};
+use fc_core::registry::Registry;
+use fc_core::tag::TagName;
 use fc_core::vocab::Vocabulary;
 use gpui::{
-    AnyElement, ClickEvent, Context, FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle, Window, actions, div, prelude::FluentBuilder, px, uniform_list,
+    AnyElement, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, Keystroke, ParentElement, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, actions, div,
+    prelude::FluentBuilder, px, uniform_list,
 };
 
+use crate::text_input::TextInput;
 use crate::theme::{Theme, tag_color};
 use crate::tree::Tree;
 
@@ -33,60 +45,105 @@ actions!(
         GoForward,
         GoParent,
         SelectAll,
-        Refresh
+        Refresh,
+        Undo,
+        Confirm,
+        Dismiss
     ]
 );
 
 /// キー操作の文脈名（main.rs のキー割り当てと対応）。
 pub const CONTEXT: &str = "Workspace";
+/// 確認画面のキー操作の文脈名。
+pub const DIALOG_CONTEXT: &str = "Dialog";
 
-const ROW_HEIGHT: f32 = 24.0;
+pub(crate) const ROW_HEIGHT: f32 = 24.0;
 const INDENT: f32 = 16.0;
 const TAGS_WIDTH: f32 = 220.0;
 const SIZE_WIDTH: f32 = 90.0;
 const DATE_WIDTH: f32 = 130.0;
-const SIDEBAR_WIDTH: f32 = 200.0;
+
+/// 開いているダイアログ。
+pub(crate) enum Dialog {
+    /// 実行前の確認（§6.2 プレビュー）。
+    Preview(Plan),
+    /// タグの登録（名前の入力）。
+    AddTag(Entity<TextInput>),
+}
 
 pub struct Workspace {
-    focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
+    pub(crate) dialog_focus: FocusHandle,
     scroll: UniformListScrollHandle,
-    vocab: Vocabulary,
+    pub(crate) config: Arc<Config>,
+    pub(crate) vocab: Arc<Vocabulary>,
+    pub(crate) data: DataDir,
+    journal: Journal,
+    pub(crate) registry: Registry,
     /// 右ペインに表示しているフォルダ。
-    current: PathBuf,
+    pub(crate) current: PathBuf,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
-    tree: Tree,
+    pub(crate) tree: Tree,
     /// 読み込みの世代。古い読み込み結果を捨てるために使う。
     generation: u64,
     loading: bool,
-    error: Option<String>,
-    places: Vec<(SharedString, PathBuf)>,
+    /// 計画・実行の最中（重ねて実行しない）。
+    pub(crate) busy: bool,
+    pub(crate) dialog: Option<Dialog>,
+    /// ステータスバーに出すメッセージと、それがエラーかどうか。
+    message: Option<(String, bool)>,
+    pub(crate) places: Vec<(SharedString, PathBuf)>,
 }
 
 impl Workspace {
     pub fn new(
         start: PathBuf,
+        config: Config,
         vocab: Vocabulary,
+        data: DataDir,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
+        let mut message = None;
+        let registry = Registry::load(&data.registry_file()).unwrap_or_else(|e| {
+            message = Some((e.to_string(), true));
+            Registry::default()
+        });
         let mut this = Self {
             focus,
+            dialog_focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
-            vocab,
+            config: Arc::new(config),
+            vocab: Arc::new(vocab),
+            journal: Journal::new(data.journal_file()),
+            data,
+            registry,
             current: start.clone(),
             back: Vec::new(),
             forward: Vec::new(),
             tree: Tree::default(),
             generation: 0,
             loading: false,
-            error: None,
+            busy: false,
+            dialog: None,
+            message,
             places: places(),
         };
         this.load(start, cx);
         this
+    }
+
+    pub(crate) fn set_message(
+        &mut self,
+        text: impl Into<String>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.message = Some((text.into(), is_error));
+        cx.notify();
     }
 
     // ---- 読み込みと移動 ----
@@ -97,7 +154,7 @@ impl Workspace {
         let generation = self.generation;
         self.current = dir.clone();
         self.loading = true;
-        self.error = None;
+        self.message = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -113,7 +170,7 @@ impl Workspace {
                     Ok(entries) => this.tree.set_root(entries),
                     Err(e) => {
                         this.tree.set_root(Vec::new());
-                        this.error = Some(format!("読み込めません: {e}"));
+                        this.message = Some((format!("読み込めません: {e}"), true));
                     }
                 }
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -124,7 +181,59 @@ impl Workspace {
         .detach();
     }
 
-    fn navigate(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+    /// 展開状態と選択を保ったまま読み直す。`renames` は直前の操作で変わったパス（選択の追従に使う）。
+    fn reload(&mut self, renames: Vec<(PathBuf, PathBuf)>, cx: &mut Context<Self>) {
+        let map = |p: &Path| map_path(p, &renames);
+        self.current = map(&self.current);
+        let root = self.current.clone();
+        let expanded: Vec<PathBuf> = self
+            .tree
+            .rows
+            .iter()
+            .filter(|r| r.expanded)
+            .map(|r| map(&r.entry.path))
+            .collect();
+        let selected: HashSet<PathBuf> = self.tree.selected.iter().map(|p| map(p)).collect();
+        let cursor = self
+            .tree
+            .cursor
+            .and_then(|c| self.tree.rows.get(c))
+            .map(|r| map(&r.entry.path));
+        self.generation += 1;
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let lists = cx
+                .background_executor()
+                .spawn(async move {
+                    let root_list = list_dir(&root);
+                    let children: Vec<_> = expanded
+                        .into_iter()
+                        .filter_map(|d| list_dir(&d).ok().map(|l| (d, l)))
+                        .collect();
+                    (root_list, children)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                match lists {
+                    (Ok(root_list), children) => {
+                        this.tree.restore(root_list, children, selected, cursor)
+                    }
+                    (Err(e), _) => {
+                        this.tree.set_root(Vec::new());
+                        this.message = Some((format!("読み込めません: {e}"), true));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn navigate(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         if dir == self.current {
             return;
         }
@@ -155,7 +264,7 @@ impl Workspace {
     }
 
     fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
-        self.load(self.current.clone(), cx);
+        self.reload(Vec::new(), cx);
     }
 
     /// 行を展開し、中身をバックグラウンドで読む。
@@ -195,8 +304,7 @@ impl Workspace {
         if !files.is_empty() {
             let paths: Vec<&Path> = files.iter().map(|e| e.path.as_path()).collect();
             if let Err(e) = fc_mac::open_with_default_app(&paths) {
-                self.error = Some(format!("開けません: {e}"));
-                cx.notify();
+                self.set_message(format!("開けません: {e}"), true, cx);
             }
         }
         if let [dir] = dirs.as_slice() {
@@ -204,7 +312,223 @@ impl Workspace {
         }
     }
 
+    // ---- 操作（計画 → 確認 → 実行） ----
+
+    /// 右ペインで選択中の項目のパス。
+    pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
+        self.tree
+            .selection()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
+    pub(crate) fn add_tags(
+        &mut self,
+        tags: Vec<TagName>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = self.selected_paths();
+        self.request_for_selection(
+            targets,
+            |targets| Request::AddTags { targets, tags },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn remove_tags(
+        &mut self,
+        tags: Vec<TagName>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = self.selected_paths();
+        self.request_for_selection(
+            targets,
+            |targets| Request::RemoveTags { targets, tags },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn move_to(&mut self, dest: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.selected_paths();
+        self.request_for_selection(
+            targets,
+            |targets| Request::Move { targets, dest },
+            window,
+            cx,
+        );
+    }
+
+    fn request_for_selection(
+        &mut self,
+        targets: Vec<PathBuf>,
+        make: impl FnOnce(Vec<PathBuf>) -> Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() {
+            self.set_message("右ペインで項目を選択してください", true, cx);
+            return;
+        }
+        self.request(make(targets), window, cx);
+    }
+
+    /// 要求を計画し（バックグラウンド）、確認画面を出すか、確認なしの設定ならそのまま実行する。
+    fn request(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.set_message("確認中…", false, cx);
+        let (config, vocab, data_dir) = (
+            self.config.clone(),
+            self.vocab.clone(),
+            self.data.path().to_owned(),
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let plan = cx
+                .background_executor()
+                .spawn(async move { Planner::new(&config, &vocab, &data_dir).plan(&request) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                let skipped = plan.items.len() - plan.ready_count();
+                if plan.ready_count() == 0 && skipped == 0 {
+                    this.set_message(
+                        format!("変更はありません（変更不要 {} 件）", plan.unchanged),
+                        false,
+                        cx,
+                    );
+                } else if this.config.confirm || skipped > 0 {
+                    // スキップがあるときは理由を見せるため、確認なしの設定でも確認画面を出す
+                    this.message = None;
+                    this.dialog = Some(Dialog::Preview(plan));
+                    window.focus(&this.dialog_focus);
+                    cx.notify();
+                } else {
+                    this.execute(plan, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn execute(&mut self, plan: Plan, cx: &mut Context<Self>) {
+        if self.busy || plan.ready_count() == 0 {
+            return;
+        }
+        self.busy = true;
+        self.set_message(format!("実行中…（{} 件）", plan.ready_count()), false, cx);
+        let journal = self.journal.clone();
+        let limit = self.config.batch_size;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { exec::execute(&plan, &journal, limit) })
+                .await;
+            this.update(cx, |this, cx| this.finish(result, "", cx)).ok();
+        })
+        .detach();
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.dialog.is_some() {
+            return;
+        }
+        self.busy = true;
+        let journal = self.journal.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { exec::undo(&journal, None) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok((plan, outcome)) => {
+                    this.finish(Ok(outcome), &format!("{}。", plan.description), cx)
+                }
+                Err(e) => {
+                    this.busy = false;
+                    this.set_message(format!("取り消せません: {e}"), true, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 実行後の後始末: 登録済フォルダのパスを追従させ、結果を表示して読み直す。
+    fn finish(&mut self, result: std::io::Result<Outcome>, prefix: &str, cx: &mut Context<Self>) {
+        self.busy = false;
+        let outcome = match result {
+            Ok(o) => o,
+            Err(e) => return self.set_message(format!("記録に失敗しました: {e}"), true, cx),
+        };
+        let renames = outcome.renames();
+        if self.registry.apply_renames(&renames) {
+            self.save_registry(cx);
+        }
+        let mut text = format!("{prefix}完了 {} 件", outcome.done.len());
+        if !outcome.failed.is_empty() {
+            text += &format!(
+                "、失敗 {} 件（{}）",
+                outcome.failed.len(),
+                outcome.failed[0].1
+            );
+        }
+        if outcome.remaining > 0 {
+            text += &format!(
+                "、未実行 {} 件（同じ操作をもう一度行うと続きを実行）",
+                outcome.remaining
+            );
+        }
+        if !outcome.done.is_empty() {
+            text += "。⌘Z で取り消せます";
+        }
+        self.set_message(text, !outcome.failed.is_empty(), cx);
+        self.reload(renames, cx);
+    }
+
+    pub(crate) fn save_registry(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.registry.save(&self.data.registry_file()) {
+            self.set_message(format!("登録を保存できません: {e}"), true, cx);
+        }
+    }
+
+    pub(crate) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = None;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
     // ---- キー操作 ----
+
+    /// 登録済みのショートカット（移動・タグ付与・タグ削除）を照合する（R-002）。
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() || event.is_held {
+            return;
+        }
+        let pressed = &event.keystroke;
+        let hit =
+            |key: &Option<String>| key.as_deref().is_some_and(|k| shortcut_matches(k, pressed));
+        if let Some(f) = self.registry.folders.iter().find(|f| hit(&f.key)) {
+            let dest = f.path.clone();
+            cx.stop_propagation();
+            self.move_to(dest, window, cx);
+        } else if let Some(t) = self.registry.tags.iter().find(|t| hit(&t.add_key)) {
+            let tag = t.name.clone();
+            cx.stop_propagation();
+            self.add_tags(vec![tag], window, cx);
+        } else if let Some(t) = self.registry.tags.iter().find(|t| hit(&t.remove_key)) {
+            let tag = t.name.clone();
+            cx.stop_propagation();
+            self.remove_tags(vec![tag], window, cx);
+        }
+    }
 
     fn move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
         self.move_cursor(-1, false, cx);
@@ -322,6 +646,10 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, w, cx| this.refresh(&Refresh, w, cx))),
             )
             .child(
+                button("undo", "↶", "⌘Z", !self.busy)
+                    .on_click(cx.listener(|this, _, w, cx| this.undo(&Undo, w, cx))),
+            )
+            .child(
                 div()
                     .flex_1()
                     .ml_2()
@@ -330,53 +658,6 @@ impl Workspace {
                     .truncate()
                     .child(self.current.display().to_string()),
             )
-    }
-
-    fn render_sidebar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .w(px(SIDEBAR_WIDTH))
-            .flex_shrink_0()
-            .h_full()
-            .bg(theme.sidebar_bg)
-            .border_r_1()
-            .border_color(theme.border)
-            .p_2()
-            .gap_0p5()
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(theme.fg_muted)
-                    .child("場所"),
-            );
-        for (ix, (label, path)) in self.places.iter().enumerate() {
-            let active = *path == self.current;
-            let path = path.clone();
-            list = list.child(
-                div()
-                    .id(("place", ix))
-                    .px_2()
-                    .h(px(ROW_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .rounded_md()
-                    .text_sm()
-                    .truncate()
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(theme.selection_unfocused))
-                    .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
-                    .text_color(theme.fg)
-                    .child(label.clone())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.focus);
-                        this.navigate(path.clone(), cx);
-                    })),
-            );
-        }
-        list
     }
 
     fn render_header(&self, theme: &Theme) -> impl IntoElement {
@@ -420,12 +701,10 @@ impl Workspace {
                         theme.fg_muted,
                     ),
                 };
-                let disclosure = if !entry.is_dir() {
-                    ""
-                } else if row.expanded {
-                    "▾"
-                } else {
-                    "▸"
+                let disclosure = match (entry.is_dir(), row.expanded) {
+                    (false, _) => "",
+                    (true, true) => "▾",
+                    (true, false) => "▸",
                 };
                 let name = div()
                     .flex_1()
@@ -502,32 +781,24 @@ impl Workspace {
             .gap_1()
             .overflow_hidden();
         for tag in &entry.tags {
-            let info = self.vocab.get(tag);
-            let color: Hsla = tag_color(info.and_then(|i| i.color.as_deref()));
-            cell = cell.child(
-                div()
-                    .px_1p5()
-                    .rounded_sm()
-                    .text_xs()
-                    .bg(color)
-                    .text_color(theme.chip_fg)
-                    .flex_shrink_0()
-                    .child(SharedString::from(tag.to_string())),
-            );
+            cell = cell.child(tag_chip(tag, &self.vocab, theme));
         }
         cell
     }
 
     fn render_status(&self, theme: &Theme) -> impl IntoElement {
         let selected = self.tree.selected.len();
-        let text = if self.loading {
-            "読み込み中…".to_owned()
-        } else if let Some(err) = &self.error {
-            err.clone()
+        let (text, is_error) = if self.loading {
+            ("読み込み中…".to_owned(), false)
+        } else if let Some((text, is_error)) = &self.message {
+            (text.clone(), *is_error)
         } else if selected > 0 {
-            format!("{} 項目中 {selected} 項目を選択", self.tree.len())
+            (
+                format!("{} 項目中 {selected} 項目を選択", self.tree.len()),
+                false,
+            )
         } else {
-            format!("{} 項目", self.tree.len())
+            (format!("{} 項目", self.tree.len()), false)
         };
         div()
             .h(px(24.0))
@@ -538,7 +809,7 @@ impl Workspace {
             .border_color(theme.border)
             .bg(theme.toolbar_bg)
             .text_xs()
-            .text_color(if self.error.is_some() {
+            .text_color(if is_error {
                 gpui::red()
             } else {
                 theme.fg_muted
@@ -568,6 +839,7 @@ impl Render for Workspace {
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::move_up))
             .on_action(cx.listener(Self::move_down))
             .on_action(cx.listener(Self::extend_up))
@@ -580,7 +852,16 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::go_parent))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::refresh))
+            .on_action(cx.listener(Self::undo))
+            // アプリを切り替えて戻ると確認画面のフォーカスが外れることがあるため、全体でも受ける
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm_dialog(window, cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                if this.dialog.is_some() {
+                    this.close_dialog(window, cx);
+                }
+            }))
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(theme.bg)
@@ -603,10 +884,64 @@ impl Render for Workspace {
                     ),
             )
             .child(self.render_status(&theme))
+            .when_some(self.render_dialog(&theme, cx), |d, dialog| d.child(dialog))
     }
 }
 
-/// 左ペインの「場所」。S4 で登録済フォルダとタグの一覧に置き換える。
+/// タグの小さな札。
+pub(crate) fn tag_chip(tag: &TagName, vocab: &Vocabulary, theme: &Theme) -> impl IntoElement {
+    let color: Hsla = tag_color(vocab.get(tag).and_then(|i| i.color.as_deref()));
+    div()
+        .px_1p5()
+        .rounded_sm()
+        .text_xs()
+        .bg(color)
+        .text_color(theme.chip_fg)
+        .flex_shrink_0()
+        .child(SharedString::from(tag.to_string()))
+}
+
+/// 登録されたショートカット（GPUI の書式）と押されたキーが一致するか。
+/// 書式が不正なショートカットは一致しない。
+pub(crate) fn shortcut_matches(binding: &str, pressed: &Keystroke) -> bool {
+    Keystroke::parse(binding)
+        .is_ok_and(|b| b.modifiers == pressed.modifiers && b.key.eq_ignore_ascii_case(&pressed.key))
+}
+
+/// ショートカットを表示用の記号にする（`shift-i` → `⇧I`）。
+pub(crate) fn shortcut_label(binding: &str) -> String {
+    let Ok(k) = Keystroke::parse(binding) else {
+        return binding.to_owned();
+    };
+    let mut s = String::new();
+    for (on, sym) in [
+        (k.modifiers.control, "⌃"),
+        (k.modifiers.alt, "⌥"),
+        (k.modifiers.shift, "⇧"),
+        (k.modifiers.platform, "⌘"),
+    ] {
+        if on {
+            s.push_str(sym);
+        }
+    }
+    s + &k.key.to_uppercase()
+}
+
+/// 操作で変わったパスを、変更後のパスに読み替える。
+fn map_path(path: &Path, renames: &[(PathBuf, PathBuf)]) -> PathBuf {
+    for (from, to) in renames {
+        if let Ok(rest) = path.strip_prefix(from) {
+            return if rest.as_os_str().is_empty() {
+                to.clone()
+            } else {
+                to.join(rest)
+            };
+        }
+    }
+    path.to_owned()
+}
+
+/// 左ペインの「場所」。
 fn places() -> Vec<(SharedString, PathBuf)> {
     let mut v = Vec::new();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
@@ -646,4 +981,38 @@ fn format_time(time: Option<SystemTime>) -> String {
                 .to_string()
         },
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_paths() {
+        let renames = vec![(PathBuf::from("/a/b"), PathBuf::from("/a/b{x}"))];
+        assert_eq!(
+            map_path(Path::new("/a/b"), &renames),
+            PathBuf::from("/a/b{x}")
+        );
+        assert_eq!(
+            map_path(Path::new("/a/b/c"), &renames),
+            PathBuf::from("/a/b{x}/c")
+        );
+        assert_eq!(
+            map_path(Path::new("/a/bc"), &renames),
+            PathBuf::from("/a/bc")
+        );
+    }
+
+    #[test]
+    fn shortcuts() {
+        let ks = |s| Keystroke::parse(s).unwrap();
+        assert!(shortcut_matches("i", &ks("i")));
+        assert!(shortcut_matches("shift-i", &ks("shift-i")));
+        assert!(!shortcut_matches("i", &ks("shift-i")));
+        assert!(!shortcut_matches("bad--", &ks("i")));
+        assert_eq!(shortcut_label("shift-i"), "⇧I");
+        assert_eq!(shortcut_label("cmd-1"), "⌘1");
+    }
 }
