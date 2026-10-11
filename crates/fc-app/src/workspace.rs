@@ -21,13 +21,13 @@ use fc_core::registry::Registry;
 use fc_core::tag::TagName;
 use fc_core::vocab::Vocabulary;
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, Keystroke, ParentElement, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, actions, div,
-    prelude::FluentBuilder, px, uniform_list,
+    AnyElement, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle,
+    Window, actions, div, prelude::FluentBuilder, px, uniform_list,
 };
 
-use crate::text_input::TextInput;
+use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{Theme, tag_color};
 use crate::tree::Tree;
 
@@ -48,12 +48,63 @@ actions!(
         Refresh,
         Undo,
         Confirm,
-        Dismiss
+        Dismiss,
+        Trash,
+        StartRename
     ]
 );
 
+/// 組み込みのキー割り当て。同じ一覧から、登録ショートカットに使えないキー（[`BUILTIN_KEYS`]）を作る。
+macro_rules! builtin_keys {
+    ($($key:literal => $action:expr),* $(,)?) => {
+        /// 組み込みの操作に割り当て済みで、登録ショートカットには使えないキー。
+        pub const BUILTIN_KEYS: &[&str] = &[$($key),*, "cmd-q"];
+
+        pub fn bind_keys(cx: &mut gpui::App) {
+            let dialog = Some(DIALOG_CONTEXT);
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", Confirm, dialog),
+                gpui::KeyBinding::new("escape", Dismiss, dialog),
+            ]);
+            let ctx = Some(CONTEXT);
+            cx.bind_keys([$(gpui::KeyBinding::new($key, $action, ctx)),*]);
+        }
+    };
+}
+
+builtin_keys! {
+    "up" => MoveUp,
+    "down" => MoveDown,
+    "shift-up" => ExtendUp,
+    "shift-down" => ExtendDown,
+    "right" => Expand,
+    "left" => Collapse,
+    "cmd-down" => OpenSelected,
+    "cmd-o" => OpenSelected,
+    "cmd-[" => GoBack,
+    "cmd-]" => GoForward,
+    "cmd-up" => GoParent,
+    "cmd-a" => SelectAll,
+    "cmd-r" => Refresh,
+    "cmd-z" => Undo,
+    "cmd-backspace" => Trash,
+    // Enter は確認画面では「実行」、それ以外では名前変更（Finder と同じ）
+    "enter" => Confirm,
+    "escape" => Dismiss,
+}
+
+/// 左ペインでショートカットを入力中の項目（R-004）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeySlot {
+    Folder(usize),
+    TagAdd(usize),
+    TagRemove(usize),
+}
+
 /// キー操作の文脈名（main.rs のキー割り当てと対応）。
 pub const CONTEXT: &str = "Workspace";
+/// ショートカット入力中の文脈名。組み込みの割り当てを持たないので、全てのキーが入力として届く。
+const CAPTURE_CONTEXT: &str = "CapturingShortcut";
 /// 確認画面のキー操作の文脈名。
 pub const DIALOG_CONTEXT: &str = "Dialog";
 
@@ -69,6 +120,12 @@ pub(crate) enum Dialog {
     Preview(Plan),
     /// タグの登録（名前の入力）。
     AddTag(Entity<TextInput>),
+    /// 名前の変更（R-005）。`suffix` はタグブロックと拡張子で、編集させない。
+    Rename {
+        input: Entity<TextInput>,
+        target: PathBuf,
+        suffix: String,
+    },
 }
 
 pub struct Workspace {
@@ -91,6 +148,8 @@ pub struct Workspace {
     /// 計画・実行の最中（重ねて実行しない）。
     pub(crate) busy: bool,
     pub(crate) dialog: Option<Dialog>,
+    /// ショートカットの入力待ち（R-004）。
+    pub(crate) capturing: Option<KeySlot>,
     /// ステータスバーに出すメッセージと、それがエラーかどうか。
     message: Option<(String, bool)>,
     pub(crate) places: Vec<(SharedString, PathBuf)>,
@@ -129,6 +188,7 @@ impl Workspace {
             loading: false,
             busy: false,
             dialog: None,
+            capturing: None,
             message,
             places: places(),
         };
@@ -384,6 +444,8 @@ impl Workspace {
         }
         self.busy = true;
         self.set_message("確認中…", false, cx);
+        // 名前変更は入力画面で確認済みなので、問題が無ければ確認画面を重ねない
+        let confirmed = matches!(request, Request::Rename { .. });
         let (config, vocab, data_dir) = (
             self.config.clone(),
             self.vocab.clone(),
@@ -403,7 +465,10 @@ impl Workspace {
                         false,
                         cx,
                     );
-                } else if this.config.confirm || skipped > 0 {
+                } else if skipped > 0
+                    || (this.config.confirm && !confirmed)
+                    || plan.items.iter().any(|i| !i.issues.is_empty())
+                {
                     // スキップがあるときは理由を見せるため、確認なしの設定でも確認画面を出す
                     this.message = None;
                     this.dialog = Some(Dialog::Preview(plan));
@@ -505,6 +570,170 @@ impl Workspace {
         cx.notify();
     }
 
+    // ---- ショートカットの変更（R-004） ----
+
+    pub(crate) fn start_capture(
+        &mut self,
+        slot: KeySlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus);
+        self.capturing = Some(slot);
+        self.set_message(
+            "割り当てるキーを押してください（Esc で中止、Delete で解除）",
+            false,
+            cx,
+        );
+    }
+
+    /// ショートカットを割り当てる。組み込みのキーや、他の項目と重なるキーは拒否する。
+    fn assign_key(&mut self, slot: KeySlot, key: Option<String>, cx: &mut Context<Self>) {
+        if let Some(k) = &key {
+            if BUILTIN_KEYS.iter().any(|b| shortcut_eq(b, k)) {
+                return self.set_message(
+                    format!("{} は組み込みの操作に使われています", shortcut_label(k)),
+                    true,
+                    cx,
+                );
+            }
+            if let Some(owner) = self.key_owner(k, slot) {
+                return self.set_message(
+                    format!("{} は {owner} に割り当て済みです", shortcut_label(k)),
+                    true,
+                    cx,
+                );
+            }
+        }
+        let label = key
+            .as_deref()
+            .map_or_else(|| "なし".to_owned(), shortcut_label);
+        let r = &mut self.registry;
+        let target = match slot {
+            KeySlot::Folder(i) => r.folders.get_mut(i).map(|f| &mut f.key),
+            KeySlot::TagAdd(i) => r.tags.get_mut(i).map(|t| &mut t.add_key),
+            KeySlot::TagRemove(i) => r.tags.get_mut(i).map(|t| &mut t.remove_key),
+        };
+        let Some(target) = target else { return };
+        *target = key;
+        self.save_registry(cx);
+        self.set_message(format!("ショートカットを {label} にしました"), false, cx);
+    }
+
+    /// `key` を使っている他の項目の説明。
+    fn key_owner(&self, key: &str, except: KeySlot) -> Option<String> {
+        let uses = |k: &Option<String>| k.as_deref().is_some_and(|k| shortcut_eq(k, key));
+        let folder = self
+            .registry
+            .folders
+            .iter()
+            .enumerate()
+            .find(|(i, f)| KeySlot::Folder(*i) != except && uses(&f.key));
+        if let Some((_, f)) = folder {
+            return Some(format!(
+                "フォルダ {}",
+                f.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default()
+            ));
+        }
+        self.registry.tags.iter().enumerate().find_map(|(i, t)| {
+            if KeySlot::TagAdd(i) != except && uses(&t.add_key) {
+                Some(format!("タグ {} の付与", t.name))
+            } else if KeySlot::TagRemove(i) != except && uses(&t.remove_key) {
+                Some(format!("タグ {} の削除", t.name))
+            } else {
+                None
+            }
+        })
+    }
+
+    // ---- 名前変更（R-005）とゴミ箱 ----
+
+    /// 選択中の1項目の名前変更を始める。タグと拡張子を除いた元の名前だけを編集させる。
+    fn start_rename(&mut self, _: &StartRename, window: &mut Window, cx: &mut Context<Self>) {
+        let selection = self.tree.selection();
+        let [entry] = selection.as_slice() else {
+            return self.set_message("名前を変更する項目を1つだけ選択してください", true, cx);
+        };
+        let Some(parsed) = fc_core::TaggedName::parse(&entry.name, entry.is_dir()) else {
+            return self.set_message("この項目の名前は変更できません（隠し項目等）", true, cx);
+        };
+        let base = parsed.base.to_owned();
+        let suffix = entry.name[parsed.base.len()..].to_owned();
+        let target = entry.path.clone();
+        let theme = Theme::for_appearance(window.appearance());
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new("名前", cx);
+            input.colors = (
+                theme.fg,
+                theme.fg_muted,
+                theme.selection,
+                theme.selection.opacity(0.35),
+            );
+            input.set_content(&base, 0..base.len(), cx);
+            input
+        });
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Submit => {
+                    let base = input.read(cx).content().to_owned();
+                    this.submit_rename(base, window, cx);
+                }
+                TextInputEvent::Cancel => this.close_dialog(window, cx),
+            },
+        )
+        .detach();
+        window.focus(&input.read(cx).focus_handle(cx));
+        self.dialog = Some(Dialog::Rename {
+            input,
+            target,
+            suffix,
+        });
+        cx.notify();
+    }
+
+    fn submit_rename(&mut self, base: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::Rename { target, .. }) = &self.dialog else {
+            return;
+        };
+        let target = target.clone();
+        if base.trim().is_empty() {
+            return self.set_message("名前を入力してください", true, cx);
+        }
+        self.close_dialog(window, cx);
+        self.request(Request::Rename { target, base }, window, cx);
+    }
+
+    /// 選択中の項目をゴミ箱へ移す。確認はせず、⌘Z で戻せるようにジャーナルに記録する。
+    fn trash(&mut self, _: &Trash, _: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.selected_paths();
+        if targets.is_empty() || self.busy || self.dialog.is_some() {
+            return;
+        }
+        self.busy = true;
+        let journal = self.journal.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let description = format!("ゴミ箱へ移動（{} 件）", targets.len());
+                    let results = targets.into_iter().map(|p| {
+                        let r = fc_mac::move_to_trash(&p);
+                        (p, r)
+                    });
+                    exec::record_external(&journal, &description, results.collect())
+                })
+                .await;
+            this.update(cx, |this, cx| this.finish(result, "ゴミ箱へ移動: ", cx))
+                .ok();
+        })
+        .detach();
+    }
+
     // ---- キー操作 ----
 
     /// 登録済みのショートカット（移動・タグ付与・タグ削除）を照合する（R-002）。
@@ -513,6 +742,15 @@ impl Workspace {
             return;
         }
         let pressed = &event.keystroke;
+        if let Some(slot) = self.capturing.take() {
+            cx.stop_propagation();
+            match pressed.key.as_str() {
+                "escape" => self.set_message("ショートカットの変更を取り消しました", false, cx),
+                "backspace" | "delete" => self.assign_key(slot, None, cx),
+                _ => self.assign_key(slot, Some(pressed.unparse()), cx),
+            }
+            return;
+        }
         let hit =
             |key: &Option<String>| key.as_deref().is_some_and(|k| shortcut_matches(k, pressed));
         if let Some(f) = self.registry.folders.iter().find(|f| hit(&f.key)) {
@@ -648,6 +886,14 @@ impl Workspace {
             .child(
                 button("undo", "↶", "⌘Z", !self.busy)
                     .on_click(cx.listener(|this, _, w, cx| this.undo(&Undo, w, cx))),
+            )
+            .child(
+                button("rename", "✎", "↩", !self.tree.selected.is_empty())
+                    .on_click(cx.listener(|this, _, w, cx| this.start_rename(&StartRename, w, cx))),
+            )
+            .child(
+                button("trash", "🗑", "⌘⌫", !self.tree.selected.is_empty())
+                    .on_click(cx.listener(|this, _, w, cx| this.trash(&Trash, w, cx))),
             )
             .child(
                 div()
@@ -837,7 +1083,11 @@ impl Render for Workspace {
         .track_scroll(self.scroll.clone())
         .flex_1();
         div()
-            .key_context(CONTEXT)
+            .key_context(if self.capturing.is_some() {
+                CAPTURE_CONTEXT
+            } else {
+                CONTEXT
+            })
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::move_up))
@@ -854,7 +1104,15 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::undo))
             // アプリを切り替えて戻ると確認画面のフォーカスが外れることがあるため、全体でも受ける
-            .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm_dialog(window, cx)))
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                if this.dialog.is_some() {
+                    this.confirm_dialog(window, cx);
+                } else {
+                    this.start_rename(&StartRename, window, cx);
+                }
+            }))
+            .on_action(cx.listener(Self::start_rename))
+            .on_action(cx.listener(Self::trash))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.dialog.is_some() {
                     this.close_dialog(window, cx);
@@ -908,6 +1166,14 @@ pub(crate) fn shortcut_matches(binding: &str, pressed: &Keystroke) -> bool {
         .is_ok_and(|b| b.modifiers == pressed.modifiers && b.key.eq_ignore_ascii_case(&pressed.key))
 }
 
+/// 2つのショートカットの書式が同じキーを指すか（`Shift-A` と `shift-a` 等）。
+pub(crate) fn shortcut_eq(a: &str, b: &str) -> bool {
+    match (Keystroke::parse(a), Keystroke::parse(b)) {
+        (Ok(x), Ok(y)) => x.modifiers == y.modifiers && x.key.eq_ignore_ascii_case(&y.key),
+        _ => a == b,
+    }
+}
+
 /// ショートカットを表示用の記号にする（`shift-i` → `⇧I`）。
 pub(crate) fn shortcut_label(binding: &str) -> String {
     let Ok(k) = Keystroke::parse(binding) else {
@@ -924,7 +1190,18 @@ pub(crate) fn shortcut_label(binding: &str) -> String {
             s.push_str(sym);
         }
     }
-    s + &k.key.to_uppercase()
+    let key = match k.key.as_str() {
+        "space" => "Space".to_owned(),
+        "backspace" => "⌫".to_owned(),
+        "delete" => "⌦".to_owned(),
+        "tab" => "⇥".to_owned(),
+        "up" => "↑".to_owned(),
+        "down" => "↓".to_owned(),
+        "left" => "←".to_owned(),
+        "right" => "→".to_owned(),
+        other => other.to_uppercase(),
+    };
+    s + &key
 }
 
 /// 操作で変わったパスを、変更後のパスに読み替える。
@@ -1014,5 +1291,11 @@ mod tests {
         assert!(!shortcut_matches("bad--", &ks("i")));
         assert_eq!(shortcut_label("shift-i"), "⇧I");
         assert_eq!(shortcut_label("cmd-1"), "⌘1");
+        assert!(shortcut_eq("Shift-A", "shift-a"));
+        assert!(!shortcut_eq("a", "shift-a"));
+        // 組み込みのキーはすべて解釈できる
+        for k in BUILTIN_KEYS {
+            assert!(Keystroke::parse(k).is_ok(), "{k}");
+        }
     }
 }

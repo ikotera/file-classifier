@@ -3,6 +3,7 @@
 //! - フォルダアイコンのクリック: そのフォルダを右ペインに表示する（R-003）。
 //! - フォルダ名のクリック: 右ペインの選択項目をそのフォルダへ移動する（R-002）。
 //! - タグ名のクリック: 選択項目にタグを付ける。「−」で外す（Q7: 付与と削除は別の操作）。
+//! - ショートカットの表示のクリック: 入力モードになり、次に押したキーを割り当てる（R-004）。
 
 use std::path::Path;
 
@@ -14,7 +15,7 @@ use gpui::{
 
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::Theme;
-use crate::workspace::{Dialog, ROW_HEIGHT, Workspace, shortcut_label, tag_chip};
+use crate::workspace::{Dialog, KeySlot, ROW_HEIGHT, Workspace, shortcut_label, tag_chip};
 
 const SIDEBAR_WIDTH: f32 = 230.0;
 
@@ -42,18 +43,6 @@ impl Workspace {
                 .hover(|s| s.bg(theme.hover))
                 .child("＋")
         };
-        let badge = |text: String| {
-            div()
-                .px_1()
-                .rounded_sm()
-                .border_1()
-                .border_color(theme.border)
-                .text_xs()
-                .text_color(theme.fg_muted)
-                .flex_shrink_0()
-                .child(text)
-        };
-
         let mut pane = div()
             .id("sidebar")
             .flex()
@@ -116,10 +105,11 @@ impl Workspace {
                                 .text_color(if missing { theme.fg_muted } else { theme.fg })
                                 .child(folder_label(&path)),
                         )
-                        .when_some(f.key.clone(), |d, k| d.child(badge(shortcut_label(&k))))
+                        .child(self.key_badge(KeySlot::Folder(ix), &f.key, theme, cx))
                         .child(remove_button(("unregister-folder", ix), theme).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
+                                this.capturing = None;
                                 this.registry.folders.remove(ix);
                                 this.save_registry(cx);
                                 cx.notify();
@@ -168,7 +158,7 @@ impl Workspace {
                             .text_color(theme.fg_muted)
                             .child(label.unwrap_or_default()),
                     )
-                    .when_some(t.add_key.clone(), |d, k| d.child(badge(shortcut_label(&k))))
+                    .child(self.key_badge(KeySlot::TagAdd(ix), &t.add_key, theme, cx))
                     .child(
                         div()
                             .id(("tag-remove", ix))
@@ -181,17 +171,18 @@ impl Workspace {
                             .text_color(theme.fg_muted)
                             .hover(|s| s.bg(theme.border))
                             .child("−")
-                            .when_some(t.remove_key.clone(), |d, k| d.child(shortcut_label(&k)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 window.focus(&this.focus);
                                 this.remove_tags(vec![remove.clone()], window, cx);
                             })),
                     )
+                    .child(self.key_badge(KeySlot::TagRemove(ix), &t.remove_key, theme, cx))
                     .child(
                         remove_button(("unregister-tag", ix), theme).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 cx.stop_propagation();
+                                this.capturing = None;
                                 this.registry.tags.remove(ix);
                                 this.save_registry(cx);
                                 cx.notify();
@@ -239,6 +230,54 @@ impl Workspace {
             );
         }
         pane
+    }
+
+    /// ショートカットの表示。クリックすると入力モードになり、次に押したキーを割り当てる（R-004）。
+    fn key_badge(
+        &self,
+        slot: KeySlot,
+        key: &Option<String>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let capturing = self.capturing == Some(slot);
+        let text = if capturing {
+            "キー…".to_owned()
+        } else {
+            key.as_deref()
+                .map_or_else(|| "－".to_owned(), shortcut_label)
+        };
+        let id = match slot {
+            KeySlot::Folder(i) => ("key-folder", i),
+            KeySlot::TagAdd(i) => ("key-tag-add", i),
+            KeySlot::TagRemove(i) => ("key-tag-remove", i),
+        };
+        div()
+            .id(id)
+            .px_1()
+            .min_w(px(18.0))
+            .flex()
+            .justify_center()
+            .rounded_sm()
+            .border_1()
+            .text_xs()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .when(capturing, |d| {
+                d.border_color(theme.selection)
+                    .bg(theme.selection)
+                    .text_color(theme.selection_fg)
+            })
+            .when(!capturing, |d| {
+                d.border_color(theme.border)
+                    .text_color(theme.fg_muted)
+                    .hover(|s| s.bg(theme.border))
+            })
+            .child(text)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.start_capture(slot, window, cx);
+            }))
     }
 
     /// 右ペインで選択中のフォルダを登録する。フォルダを選んでいなければ表示中のフォルダを登録する。

@@ -96,31 +96,7 @@ fn measure(started: Instant, label: &str) {
 }
 
 fn bind_keys(cx: &mut App) {
-    use workspace::*;
     text_input::bind_keys(cx);
-    let dialog = Some(DIALOG_CONTEXT);
-    cx.bind_keys([
-        KeyBinding::new("enter", Confirm, dialog),
-        KeyBinding::new("escape", Dismiss, dialog),
-    ]);
-    let ctx = Some(CONTEXT);
-    cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("up", MoveUp, ctx),
-        KeyBinding::new("down", MoveDown, ctx),
-        KeyBinding::new("shift-up", ExtendUp, ctx),
-        KeyBinding::new("shift-down", ExtendDown, ctx),
-        KeyBinding::new("right", Expand, ctx),
-        KeyBinding::new("left", Collapse, ctx),
-        KeyBinding::new("cmd-down", OpenSelected, ctx),
-        KeyBinding::new("cmd-o", OpenSelected, ctx),
-        KeyBinding::new("cmd-[", GoBack, ctx),
-        KeyBinding::new("cmd-]", GoForward, ctx),
-        KeyBinding::new("cmd-up", GoParent, ctx),
-        KeyBinding::new("cmd-a", SelectAll, ctx),
-        KeyBinding::new("cmd-r", Refresh, ctx),
-        KeyBinding::new("cmd-z", Undo, ctx),
-        KeyBinding::new("enter", Confirm, ctx),
-        KeyBinding::new("escape", Dismiss, ctx),
-    ]);
+    workspace::bind_keys(cx);
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
 }

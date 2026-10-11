@@ -43,6 +43,34 @@ impl Workspace {
                     "英小文字で始まり、英小文字・数字・- のみ（5文字以下を推奨）。語彙の別名も使えます。Enter で登録、Esc で閉じる",
                 ))
                 .into_any_element(),
+            Dialog::Rename { input, suffix, .. } => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().child("名前の変更"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.bg)
+                        .text_sm()
+                        .child(div().flex_1().min_w_0().child(input.clone()))
+                        // タグと拡張子は変えない（表示のみ）
+                        .child(div().flex_shrink_0().text_color(theme.fg_muted).child(suffix.clone())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .child("タグと拡張子はそのまま残ります。Enter で変更、Esc で閉じる"),
+                )
+                .into_any_element(),
         };
         Some(
             div()

@@ -106,7 +106,6 @@ impl TextInput {
     }
 
     /// 内容を差し替え、`selection` の範囲を選択した状態にする（名前変更で元の名前を全選択する等）。
-    #[allow(dead_code)] // S5 の名前変更で使う
     pub fn set_content(&mut self, text: &str, selection: Range<usize>, cx: &mut Context<Self>) {
         self.content = text.to_owned().into();
         self.selected_range = selection.start.min(text.len())..selection.end.min(text.len());

@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 fc-core = { path = "../fc-core" }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSError", "NSString"] }
 
 [lints]
 workspace = true

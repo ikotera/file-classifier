@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::journal::{Journal, OpSummary, Record, new_op_id, now_secs};
 use crate::plan::{Plan, PlanItem, SkipReason, same_file};
@@ -73,6 +73,51 @@ fn run(
         match result {
             Ok(()) => outcome.done.push(item.clone()),
             Err(e) => outcome.failed.push((item.clone(), e.to_string())),
+        }
+    }
+    outcome.op_id = Some(id);
+    Ok(outcome)
+}
+
+/// アプリの外の仕組みで行った移動（ゴミ箱へ移す等）を、1つの操作として記録する。
+/// 各件は（元のパス, 移動後のパスまたはエラー）。記録しておけば [`undo`] で元に戻せる。
+pub fn record_external(
+    journal: &Journal,
+    description: &str,
+    results: Vec<(PathBuf, Result<PathBuf, String>)>,
+) -> io::Result<Outcome> {
+    let mut outcome = Outcome::default();
+    if results.is_empty() {
+        return Ok(outcome);
+    }
+    let id = new_op_id(&journal.ops()?);
+    journal.append(&Record::Op {
+        id: id.clone(),
+        time: now_secs(),
+        description: description.to_owned(),
+        undo_of: None,
+        retry_of: None,
+    })?;
+    for (from, result) in results {
+        let (to, error) = match result {
+            Ok(to) => (to, None),
+            Err(e) => (from.clone(), Some(e)),
+        };
+        journal.append(&Record::Rename {
+            op: id.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            error: error.clone(),
+        })?;
+        let item = PlanItem {
+            from,
+            to,
+            issues: Vec::new(),
+            skip: None,
+        };
+        match error {
+            None => outcome.done.push(item),
+            Some(e) => outcome.failed.push((item, e)),
         }
     }
     outcome.op_id = Some(id);
@@ -186,6 +231,8 @@ pub fn plan_retry(journal: &Journal, op_id: Option<&str>) -> Result<(Plan, Strin
             .collect();
         op.failed
             .iter()
+            // 外部の操作（record_external）の失敗は変更後のパスを持たないため再試行しない
+            .filter(|(f, t, _)| f != t)
             .map(|(f, t, _)| (f.clone(), t.clone()))
             .filter(|pair| !resolved.contains(&pair))
             .collect()
@@ -253,7 +300,6 @@ mod tests {
     use crate::test_util::tempdir;
     use crate::vocab::Vocabulary;
     use std::fs;
-    use std::path::PathBuf;
 
     fn listing(dir: &Path) -> Vec<String> {
         let mut v: Vec<_> = fs::read_dir(dir)
@@ -335,6 +381,25 @@ mod tests {
             retry(&journal, None, None),
             Err(SelectError::NothingToDo)
         ));
+    }
+
+    #[test]
+    fn external_moves_can_be_undone() {
+        let tmp = tempdir();
+        let root = tmp.path();
+        fs::create_dir(root.join("trash")).unwrap();
+        fs::write(root.join("a"), "").unwrap();
+        // 外部の仕組みでの移動を模す
+        fs::rename(root.join("a"), root.join("trash/a 2")).unwrap();
+        let journal = Journal::new(root.join("data/journal.jsonl"));
+        let results = vec![
+            (root.join("a"), Ok(root.join("trash/a 2"))),
+            (root.join("b"), Err("ゴミ箱がありません".to_owned())),
+        ];
+        let outcome = record_external(&journal, "ゴミ箱へ移動（2 件）", results).unwrap();
+        assert_eq!((outcome.done.len(), outcome.failed.len()), (1, 1));
+        undo(&journal, None).unwrap();
+        assert!(root.join("a").exists());
     }
 
     #[test]
