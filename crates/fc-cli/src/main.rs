@@ -76,6 +76,8 @@ enum Command {
     Undo { op: Option<String> },
     /// 操作で失敗した件を再試行する（省略時は最後に失敗があった操作）
     Retry { op: Option<String> },
+    /// 名前で検索する（`#タグ` でタグの条件。範囲は指定フォルダの下、省略時は現在のフォルダ）
+    Search { query: String, dir: Option<PathBuf> },
     /// 操作の記録を表示する
     Log {
         /// 表示する件数
@@ -171,7 +173,7 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
                     autotag::enable(&dir).map_err(|e| e.to_string())?;
                     println!("自動タグをオンにしました: {}", dir.display());
                 }
-                Request::ApplyAutoTags { dir }
+                Request::ApplyAutoTags { dirs: vec![dir] }
             }
             AutoAction::Off { dir } => {
                 let dir = absolute(dir)?;
@@ -183,7 +185,7 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             AutoAction::Apply { dir } => Request::ApplyAutoTags {
-                dir: absolute(dir)?,
+                dirs: vec![absolute(dir)?],
             },
             AutoAction::Status { dir } => {
                 let dir = absolute(dir)?;
@@ -218,6 +220,32 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
             let (_, outcome) =
                 exec::retry(&env.journal, op.as_deref(), limit).map_err(|e| e.to_string())?;
             return Ok(report(&outcome));
+        }
+        Command::Search { query, dir } => {
+            let query = fc_core::search::Query::parse(query)?;
+            let root = absolute(dir.as_deref().unwrap_or(Path::new(".")))?;
+            let mut ex = fc_core::exclude::Exclusions::new(
+                env.config.exclude.clone(),
+                env.data.path().to_owned(),
+            );
+            let started = std::time::Instant::now();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let result = fc_core::search::search(&root, &query, &mut ex, &cancel, 5000);
+            for e in &result.entries {
+                println!("{}", shown(&e.path));
+            }
+            let more = if result.truncated {
+                "（上限で打ち切り）"
+            } else {
+                ""
+            };
+            eprintln!(
+                "{} 件{more}、{} フォルダを {:.0?} で検索",
+                result.entries.len(),
+                result.dirs_scanned,
+                started.elapsed()
+            );
+            return Ok(ExitCode::SUCCESS);
         }
         Command::Log { count } => {
             log(&env.journal, *count)?;

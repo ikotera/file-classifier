@@ -62,6 +62,8 @@ pub fn bind_keys(cx: &mut App) {
 pub enum TextInputEvent {
     Submit,
     Cancel,
+    /// 確定した内容が変わった（変換中の文字の変化では送らない）。
+    Changed,
 }
 
 pub struct TextInput {
@@ -379,6 +381,7 @@ impl EntityInputHandler for TextInput {
                 .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
+        cx.emit(TextInputEvent::Changed);
         cx.notify();
     }
 

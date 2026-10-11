@@ -186,7 +186,7 @@ impl Workspace {
     pub(crate) fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Dialog::Preview(plan)) = self.dialog.take() {
             self.close_dialog(window, cx);
-            self.execute(plan, cx);
+            self.execute(plan, window, cx);
         }
     }
 }

@@ -22,6 +22,8 @@ pub struct Entry {
     /// ファイルのサイズ（バイト）。フォルダは `None`（R-018 で別途計算する）。
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
+    /// フォルダの自動タグがオンか（§6.3）。ファイルは常に `false`。
+    pub auto_tag: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +74,7 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
             kind,
             size: (kind != EntryKind::Dir).then_some(meta.len()),
             modified: meta.modified().ok(),
+            auto_tag: kind == EntryKind::Dir && crate::autotag::is_enabled(&item.path()),
         });
     }
     entries.sort_by_cached_key(|e| (e.display_name.to_lowercase(), e.name.clone()));
@@ -119,6 +122,9 @@ mod tests {
         assert!(list[2].is_dir());
         assert_eq!(list[2].size, None);
         assert_eq!(list[2].tags[0].as_str(), "pj");
+        assert!(!list[2].auto_tag);
+        crate::autotag::enable(&r.join("dir{pj}")).unwrap();
+        assert!(list_dir(r).unwrap()[2].auto_tag);
     }
 
     #[test]

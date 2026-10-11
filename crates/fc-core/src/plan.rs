@@ -38,8 +38,8 @@ pub enum Request {
         targets: Vec<PathBuf>,
         dest: PathBuf,
     },
-    /// フォルダの中の全ファイルに自動タグを付け直す（R-010）。
-    ApplyAutoTags { dir: PathBuf },
+    /// フォルダ（複数可）の中の全ファイルに自動タグを付け直す（R-010）。
+    ApplyAutoTags { dirs: Vec<PathBuf> },
 }
 
 impl Request {
@@ -64,7 +64,10 @@ impl Request {
             Self::Move { targets, dest } => {
                 format!("移動 → {}（{} 件）", name(dest), targets.len())
             }
-            Self::ApplyAutoTags { dir } => format!("自動タグ適用 {}", name(dir)),
+            Self::ApplyAutoTags { dirs } => match dirs.as_slice() {
+                [dir] => format!("自動タグ適用 {}", name(dir)),
+                _ => format!("自動タグ適用（{} フォルダ）", dirs.len()),
+            },
         }
     }
 }
@@ -172,7 +175,15 @@ impl<'a> Planner<'a> {
                     self.move_item(&mut draft, t, dest);
                 }
             }
-            Request::ApplyAutoTags { dir } => self.apply_auto(&mut draft, dir),
+            Request::ApplyAutoTags { dirs } => {
+                // 他の対象の中にあるフォルダは、外側の走査に含まれるので除く
+                for dir in dirs
+                    .iter()
+                    .filter(|d| !dirs.iter().any(|o| o != *d && d.starts_with(o)))
+                {
+                    self.apply_auto(&mut draft, dir);
+                }
+            }
         }
         draft.finish(request.describe(), self.config)
     }
@@ -593,7 +604,13 @@ mod tests {
         fs::write(pj.join("docs{doc}/z.txt"), "").unwrap();
         crate::autotag::enable(&pj).unwrap();
         crate::autotag::enable(&pj.join("docs{doc}")).unwrap();
-        let p = plan(r, Request::ApplyAutoTags { dir: pj.clone() });
+        // 内側のフォルダを重ねて指定しても二重にならない
+        let p = plan(
+            r,
+            Request::ApplyAutoTags {
+                dirs: vec![pj.clone(), pj.join("docs{doc}")],
+            },
+        );
         assert_eq!(
             names(&p),
             [

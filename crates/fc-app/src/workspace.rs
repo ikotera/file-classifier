@@ -10,14 +10,18 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
+use fc_core::autotag;
 use fc_core::config::{Config, DataDir};
+use fc_core::exclude::Exclusions;
 use fc_core::exec::{self, Outcome};
 use fc_core::journal::Journal;
 use fc_core::listing::{Entry, format_size, list_dir};
 use fc_core::plan::{Plan, Planner, Request};
 use fc_core::registry::Registry;
+use fc_core::search::{self, Query};
 use fc_core::tag::TagName;
 use fc_core::vocab::Vocabulary;
 use gpui::{
@@ -51,7 +55,8 @@ actions!(
         Dismiss,
         Trash,
         StartRename,
-        CopyFiles
+        CopyFiles,
+        FocusSearch
     ]
 );
 
@@ -90,6 +95,7 @@ builtin_keys! {
     "cmd-z" => Undo,
     "cmd-backspace" => Trash,
     "cmd-c" => CopyFiles,
+    "cmd-f" => FocusSearch,
     // Enter は確認画面では「実行」、それ以外では名前変更（Finder と同じ）
     "enter" => Confirm,
     "escape" => Dismiss,
@@ -157,7 +163,27 @@ pub struct Workspace {
     /// ステータスバーに出すメッセージと、それがエラーかどうか。
     message: Option<(String, bool)>,
     pub(crate) places: Vec<(SharedString, PathBuf)>,
+    /// ツールバーの検索欄（R-017）。
+    search_input: Entity<TextInput>,
+    /// 検索中なら、その状態。右ペインには検索結果を表示する。
+    pub(crate) search: Option<SearchState>,
 }
+
+/// 検索の状態（R-017）。
+pub(crate) struct SearchState {
+    /// 検索範囲（表示していたフォルダ）。
+    pub root: PathBuf,
+    pub query: String,
+    pub running: bool,
+    pub truncated: bool,
+    /// 実行中の検索を止める旗。新しい検索を始めるときに立てる。
+    cancel: Arc<AtomicBool>,
+}
+
+/// 検索結果の上限件数。
+const SEARCH_LIMIT: usize = 5000;
+/// 入力が止まってから検索を始めるまでの時間。
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
 impl Workspace {
     pub fn new(
@@ -175,6 +201,37 @@ impl Workspace {
             message = Some((e.to_string(), true));
             Registry::default()
         });
+        let theme = Theme::for_appearance(window.appearance());
+        let search_input = cx.new(|cx| {
+            let mut input = TextInput::new("検索（#タグ で絞り込み）", cx);
+            input.colors = (
+                theme.fg,
+                theme.fg_muted,
+                theme.selection,
+                theme.selection.opacity(0.35),
+            );
+            input
+        });
+        cx.subscribe_in(
+            &search_input,
+            window,
+            |this, input, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => {
+                    let text = input.read(cx).content().to_owned();
+                    this.schedule_search(text, cx);
+                }
+                // Enter で結果の一覧へ移る
+                TextInputEvent::Submit => {
+                    window.focus(&this.focus);
+                    if this.tree.cursor.is_none() && this.tree.len() > 0 {
+                        this.tree.click(0, false, false);
+                    }
+                    cx.notify();
+                }
+                TextInputEvent::Cancel => this.end_search(window, cx),
+            },
+        )
+        .detach();
         let mut this = Self {
             focus,
             dialog_focus: cx.focus_handle(),
@@ -196,6 +253,8 @@ impl Workspace {
             context_menu: None,
             message,
             places: places(),
+            search_input,
+            search: None,
         };
         this.load(start, cx);
         this
@@ -215,6 +274,7 @@ impl Workspace {
 
     /// フォルダの中身をバックグラウンドで読み、右ペインに表示する。
     fn load(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.clear_search(cx);
         self.generation += 1;
         let generation = self.generation;
         self.current = dir.clone();
@@ -250,6 +310,14 @@ impl Workspace {
     fn reload(&mut self, renames: Vec<(PathBuf, PathBuf)>, cx: &mut Context<Self>) {
         let map = |p: &Path| map_path(p, &renames);
         self.current = map(&self.current);
+        if let Some(search) = &mut self.search {
+            // 検索中は同じ条件で探し直し、選択は変更後のパスで引き継ぐ
+            search.root = map(&search.root);
+            let selected: HashSet<PathBuf> = self.tree.selected.iter().map(|p| map(p)).collect();
+            let query = search.query.clone();
+            self.run_search(query, Some(selected), cx);
+            return;
+        }
         let root = self.current.clone();
         let expanded: Vec<PathBuf> = self
             .tree
@@ -480,7 +548,7 @@ impl Workspace {
                     window.focus(&this.dialog_focus);
                     cx.notify();
                 } else {
-                    this.execute(plan, cx);
+                    this.execute(plan, window, cx);
                 }
             })
             .ok();
@@ -488,7 +556,7 @@ impl Workspace {
         .detach();
     }
 
-    pub(crate) fn execute(&mut self, plan: Plan, cx: &mut Context<Self>) {
+    pub(crate) fn execute(&mut self, plan: Plan, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || plan.ready_count() == 0 {
             return;
         }
@@ -496,31 +564,38 @@ impl Workspace {
         self.set_message(format!("実行中…（{} 件）", plan.ready_count()), false, cx);
         let journal = self.journal.clone();
         let limit = self.config.batch_size;
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { exec::execute(&plan, &journal, limit) })
                 .await;
-            this.update(cx, |this, cx| this.finish(result, "", cx)).ok();
+            this.update_in(cx, |this, window, cx| {
+                this.finish(result, "", true, window, cx)
+            })
+            .ok();
         })
         .detach();
     }
 
-    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.dialog.is_some() {
             return;
         }
         self.busy = true;
         let journal = self.journal.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { exec::undo(&journal, None) })
                 .await;
-            this.update(cx, |this, cx| match result {
-                Ok((plan, outcome)) => {
-                    this.finish(Ok(outcome), &format!("{}。", plan.description), cx)
-                }
+            this.update_in(cx, |this, window, cx| match result {
+                Ok((plan, outcome)) => this.finish(
+                    Ok(outcome),
+                    &format!("{}。", plan.description),
+                    false,
+                    window,
+                    cx,
+                ),
                 Err(e) => {
                     this.busy = false;
                     this.set_message(format!("取り消せません: {e}"), true, cx);
@@ -532,7 +607,15 @@ impl Workspace {
     }
 
     /// 実行後の後始末: 登録済フォルダのパスを追従させ、結果を表示して読み直す。
-    fn finish(&mut self, result: std::io::Result<Outcome>, prefix: &str, cx: &mut Context<Self>) {
+    /// `chain` なら、自動タグがオンのフォルダのタグが変わったときに、中のファイルへの付け直しを提案する。
+    fn finish(
+        &mut self,
+        result: std::io::Result<Outcome>,
+        prefix: &str,
+        chain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = false;
         let outcome = match result {
             Ok(o) => o,
@@ -560,7 +643,169 @@ impl Workspace {
             text += "。⌘Z で取り消せます";
         }
         self.set_message(text, !outcome.failed.is_empty(), cx);
+        let retagged = if chain {
+            retagged_auto_dirs(&renames)
+        } else {
+            Vec::new()
+        };
         self.reload(renames, cx);
+        if !retagged.is_empty() {
+            // 自動タグがオンのフォルダにタグを付けた・外したら、中のファイルへの付け直しを確認画面で提案する
+            self.request(Request::ApplyAutoTags { dirs: retagged }, window, cx);
+        }
+    }
+
+    // ---- 自動タグ（R-010） ----
+
+    /// 選択中のフォルダの自動タグをオンにし、中のファイルへの付与を確認画面で提案する。
+    pub(crate) fn enable_auto_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dirs = self.selected_dirs();
+        for d in &dirs {
+            if let Err(e) = autotag::enable(d) {
+                return self.set_message(format!("自動タグをオンにできません: {e}"), true, cx);
+            }
+        }
+        self.reload(Vec::new(), cx);
+        self.request(Request::ApplyAutoTags { dirs }, window, cx);
+    }
+
+    /// 選択中のフォルダの自動タグをオフにする。付いたタグは外さない（Q6）。
+    pub(crate) fn disable_auto_tag(&mut self, cx: &mut Context<Self>) {
+        for d in self.selected_dirs() {
+            if let Err(e) = autotag::disable(&d) {
+                return self.set_message(format!("自動タグをオフにできません: {e}"), true, cx);
+            }
+        }
+        self.set_message(
+            "自動タグをオフにしました（付いたタグは残ります）",
+            false,
+            cx,
+        );
+        self.reload(Vec::new(), cx);
+    }
+
+    /// 選択中のフォルダの中のファイルに自動タグを付け直す。
+    pub(crate) fn reapply_auto_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dirs = self.selected_dirs();
+        if !dirs.is_empty() {
+            self.request(Request::ApplyAutoTags { dirs }, window, cx);
+        }
+    }
+
+    pub(crate) fn selected_dirs(&self) -> Vec<PathBuf> {
+        self.tree
+            .selection()
+            .iter()
+            .filter(|e| e.is_dir())
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
+    // ---- 検索（R-017） ----
+
+    /// ⌘F: 検索欄へ移る。
+    fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.search_input.read(cx).content().len();
+        self.search_input.update(cx, |input, cx| {
+            let text = input.content().to_owned();
+            input.set_content(&text, 0..len, cx);
+        });
+        window.focus(&self.search_input.read(cx).focus_handle(cx));
+    }
+
+    /// 入力が止まるのを待ってから検索する。空なら検索をやめて元の表示に戻す。
+    fn schedule_search(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.trim().is_empty() {
+            if self.search.is_some() {
+                self.clear_search(cx);
+                self.reload(Vec::new(), cx);
+            }
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    this.run_search(text, None, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 検索をバックグラウンドで実行する。`keep` は結果の中で選択したままにする項目。
+    fn run_search(&mut self, text: String, keep: Option<HashSet<PathBuf>>, cx: &mut Context<Self>) {
+        let query = match Query::parse(&text) {
+            Ok(q) if !q.is_empty() => q,
+            Ok(_) => return,
+            Err(e) => return self.set_message(format!("検索語が正しくありません: {e}"), true, cx),
+        };
+        let root = self
+            .search
+            .as_ref()
+            .map_or_else(|| self.current.clone(), |s| s.root.clone());
+        if let Some(old) = &self.search {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search = Some(SearchState {
+            root: root.clone(),
+            query: text,
+            running: true,
+            truncated: false,
+            cancel: cancel.clone(),
+        });
+        self.message = None;
+        self.generation += 1;
+        let generation = self.generation;
+        cx.notify();
+        let (config, data_dir) = (self.config.clone(), self.data.path().to_owned());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ex = Exclusions::new(config.exclude.clone(), data_dir);
+                    search::search(&root, &query, &mut ex, &cancel, SEARCH_LIMIT)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation || result.cancelled {
+                    return;
+                }
+                if let Some(s) = &mut this.search {
+                    s.running = false;
+                    s.truncated = result.truncated;
+                }
+                let selected = keep.unwrap_or_default();
+                this.tree
+                    .restore(result.entries, Vec::new(), selected, None);
+                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 検索の状態だけを消す（検索欄の文字も消す）。
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.search.take() {
+            s.cancel.store(true, Ordering::Relaxed);
+        }
+        if !self.search_input.read(cx).content().is_empty() {
+            self.search_input
+                .update(cx, |input, cx| input.set_content("", 0..0, cx));
+        }
+    }
+
+    /// 検索をやめて、表示していたフォルダに戻る。
+    pub(crate) fn end_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_search(cx);
+        window.focus(&self.focus);
+        self.reload(Vec::new(), cx);
     }
 
     pub(crate) fn save_registry(&mut self, cx: &mut Context<Self>) {
@@ -694,6 +939,7 @@ impl Workspace {
                     this.submit_rename(base, window, cx);
                 }
                 TextInputEvent::Cancel => this.close_dialog(window, cx),
+                TextInputEvent::Changed => {}
             },
         )
         .detach();
@@ -719,14 +965,14 @@ impl Workspace {
     }
 
     /// 選択中の項目をゴミ箱へ移す。確認はせず、⌘Z で戻せるようにジャーナルに記録する。
-    pub(crate) fn trash(&mut self, _: &Trash, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn trash(&mut self, _: &Trash, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.selected_paths();
         if targets.is_empty() || self.busy || self.dialog.is_some() {
             return;
         }
         self.busy = true;
         let journal = self.journal.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -738,8 +984,10 @@ impl Workspace {
                     exec::record_external(&journal, &description, results.collect())
                 })
                 .await;
-            this.update(cx, |this, cx| this.finish(result, "ゴミ箱へ移動: ", cx))
-                .ok();
+            this.update_in(cx, |this, window, cx| {
+                this.finish(result, "ゴミ箱へ移動: ", false, window, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -748,7 +996,15 @@ impl Workspace {
 
     /// 登録済みのショートカット（移動・タグ付与・タグ削除）を照合する（R-002）。
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog.is_some() || event.is_held {
+        // 検索欄に入力中のキーは、登録ショートカットとして扱わない
+        if self.dialog.is_some()
+            || event.is_held
+            || self
+                .search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
             return;
         }
         let pressed = &event.keystroke;
@@ -914,6 +1170,28 @@ impl Workspace {
                     .truncate()
                     .child(self.current.display().to_string()),
             )
+            .child(
+                div()
+                    .w(px(260.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if self.search.is_some() {
+                        theme.selection
+                    } else {
+                        theme.border
+                    })
+                    .bg(theme.bg)
+                    .text_sm()
+                    .child(div().text_color(theme.fg_muted).child("⌕"))
+                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
+                    .child(div().text_xs().text_color(theme.fg_muted).child("⌘F")),
+            )
     }
 
     fn render_header(&self, theme: &Theme) -> impl IntoElement {
@@ -987,7 +1265,33 @@ impl Workspace {
                         div()
                             .truncate()
                             .child(SharedString::from(entry.display_name.clone())),
-                    );
+                    )
+                    // 自動タグがオンのフォルダの印（§6.3）
+                    .when(entry.auto_tag, |d| {
+                        d.child(
+                            div()
+                                .ml_1()
+                                .px_1()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(muted)
+                                .text_xs()
+                                .text_color(muted)
+                                .flex_shrink_0()
+                                .child("自動"),
+                        )
+                    })
+                    // 検索結果では、検索範囲からの場所を添える
+                    .when_some(search_location(entry, self.search.as_ref()), |d, loc| {
+                        d.child(
+                            div()
+                                .ml_2()
+                                .truncate()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(loc),
+                        )
+                    });
                 Some(
                     div()
                         .id(("row", ix))
@@ -1052,11 +1356,26 @@ impl Workspace {
         let selected = self.tree.selected.len();
         let (text, is_error) = if self.loading {
             ("読み込み中…".to_owned(), false)
+        } else if let Some(search) = self.search.as_ref().filter(|s| s.running) {
+            (format!("検索中…（{}）", search.root.display()), false)
         } else if let Some((text, is_error)) = &self.message {
             (text.clone(), *is_error)
         } else if selected > 0 {
             (
                 format!("{} 項目中 {selected} 項目を選択", self.tree.len()),
+                false,
+            )
+        } else if let Some(search) = &self.search {
+            let more = if search.truncated {
+                format!("（上限 {SEARCH_LIMIT} 件で打ち切り）")
+            } else {
+                String::new()
+            };
+            (
+                format!(
+                    "{} 件見つかりました{more}。Esc で検索を終える",
+                    self.tree.len()
+                ),
                 false,
             )
         } else {
@@ -1130,11 +1449,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::start_rename))
             .on_action(cx.listener(Self::trash))
             .on_action(cx.listener(|this, _: &CopyFiles, _, cx| this.copy_files(cx)))
+            .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.context_menu.is_some() {
                     this.close_context_menu(cx);
                 } else if this.dialog.is_some() {
                     this.close_dialog(window, cx);
+                } else if this.search.is_some() {
+                    this.end_search(window, cx);
                 }
             }))
             .size_full()
@@ -1224,6 +1546,40 @@ pub(crate) fn shortcut_label(binding: &str) -> String {
         other => other.to_uppercase(),
     };
     s + &key
+}
+
+/// 検索結果の項目の場所（検索範囲から見た親フォルダ）。検索中でなければ `None`。
+fn search_location(entry: &Entry, search: Option<&SearchState>) -> Option<String> {
+    let search = search?;
+    let parent = entry.path.parent()?;
+    let rel = parent.strip_prefix(&search.root).ok()?;
+    Some(if rel.as_os_str().is_empty() {
+        "./".to_owned()
+    } else {
+        format!("{}/", rel.display())
+    })
+}
+
+/// リネームのうち、自動タグがオンのフォルダでタグが変わったもの（変更後のパス）。
+fn retagged_auto_dirs(renames: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+    let tags_of = |p: &Path| {
+        let name = p.file_name()?.to_str()?.to_owned();
+        fc_core::TaggedName::parse(&name, true).map(|t| t.tags)
+    };
+    renames
+        .iter()
+        .filter(|(_, to)| to.is_dir() && autotag::is_enabled(to))
+        .filter(|(from, to)| {
+            let (mut a, mut b) = (
+                tags_of(from).unwrap_or_default(),
+                tags_of(to).unwrap_or_default(),
+            );
+            a.sort();
+            b.sort();
+            a != b
+        })
+        .map(|(_, to)| to.clone())
+        .collect()
 }
 
 /// 操作で変わったパスを、変更後のパスに読み替える。

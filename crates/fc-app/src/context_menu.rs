@@ -2,6 +2,7 @@
 //!
 //! Finder の標準的なコマンド（開く、このアプリケーションで開く、コピー、ゴミ箱に入れる）と、
 //! finder_extension の機能（名前をコピー、パスをコピー、名前で検索）を、選択中の複数項目に実行する。
+//! フォルダを選んでいるときは、自動タグのオン・オフと付け直しも出す（R-010）。
 
 use std::path::PathBuf;
 
@@ -129,6 +130,9 @@ impl Workspace {
         let selection = self.tree.selection();
         let has_files = selection.iter().any(|e| !e.is_dir());
         let count = selection.len();
+        let dirs: Vec<_> = selection.iter().filter(|e| e.is_dir()).collect();
+        let all_auto = !dirs.is_empty() && dirs.iter().all(|e| e.auto_tag);
+        let any_auto = dirs.iter().any(|e| e.auto_tag);
 
         let item = |id: ElementId, label: String, shortcut: &'static str, enabled: bool| {
             div()
@@ -239,6 +243,34 @@ impl Workspace {
                             }
                         )),
                     )
+                    .when(!dirs.is_empty(), |panel| {
+                        let (label, enable) = if all_auto {
+                            ("自動タグをオフにする", false)
+                        } else {
+                            ("自動タグをオンにする", true)
+                        };
+                        panel
+                            .child(separator())
+                            .child(item("auto-toggle".into(), label.into(), "", true).on_click(act!(
+                                move |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                                    if enable {
+                                        this.enable_auto_tag(w, cx)
+                                    } else {
+                                        this.disable_auto_tag(cx)
+                                    }
+                                }
+                            )))
+                            .child(
+                                item("auto-apply".into(), "自動タグを付け直す".into(), "", any_auto)
+                                    .when(any_auto, |d| {
+                                        d.on_click(act!(
+                                            |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                                                this.reapply_auto_tag(w, cx)
+                                            }
+                                        ))
+                                    }),
+                            )
+                    })
                     .child(separator())
                     .child(
                         item("copy-name".into(), "名前をコピー".into(), "", count > 0).on_click(

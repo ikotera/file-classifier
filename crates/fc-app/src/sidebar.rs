@@ -328,6 +328,7 @@ impl Workspace {
                     this.submit_tags(&text, window, cx);
                 }
                 TextInputEvent::Cancel => this.close_dialog(window, cx),
+                TextInputEvent::Changed => {}
             },
         )
         .detach();

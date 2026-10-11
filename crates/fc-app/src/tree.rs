@@ -251,6 +251,7 @@ mod tests {
             kind: if dir { EntryKind::Dir } else { EntryKind::File },
             size: None,
             modified: None,
+            auto_tag: false,
         }
     }
 
