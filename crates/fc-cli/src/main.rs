@@ -473,7 +473,12 @@ fn parse(names: &[String], is_dir: bool) {
                 .year()
                 .map(|y| format!("（西暦 {y} 年）"))
                 .unwrap_or_default();
-            println!("  タグ:     {tag} [{:?}]{year}", kind_of(tag, &vocab));
+            let label = vocab
+                .get(tag)
+                .and_then(|i| i.label.clone())
+                .map(|l| format!("「{l}」"))
+                .unwrap_or_default();
+            println!("  タグ:     {tag} [{:?}]{label}{year}", kind_of(tag));
         }
     }
 }

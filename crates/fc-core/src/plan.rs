@@ -205,7 +205,7 @@ impl<'a> Planner<'a> {
         };
         let mut tags = parsed.tags.clone();
         edit(&mut tags);
-        let new_name = parsed.with_tags(tags, self.vocab);
+        let new_name = parsed.with_tags(tags);
         draft.push(path, sibling(path, &new_name), &name, &new_name);
     }
 
@@ -237,7 +237,7 @@ impl<'a> Planner<'a> {
             Some(parsed) if !is_dir && !auto.is_empty() => {
                 let mut tags = parsed.tags.clone();
                 tags.extend(auto.iter().cloned());
-                parsed.with_tags(tags, self.vocab)
+                parsed.with_tags(tags)
             }
             _ => name.clone(),
         };
@@ -278,7 +278,7 @@ impl<'a> Planner<'a> {
         };
         let mut tags = parsed.tags.clone();
         tags.extend(auto.iter().cloned());
-        let new_name = parsed.with_tags(tags, self.vocab);
+        let new_name = parsed.with_tags(tags);
         let from = moved_to.unwrap_or(file);
         if new_name == name {
             draft.unchanged += 1;

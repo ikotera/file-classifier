@@ -154,51 +154,30 @@ impl std::str::FromStr for TagName {
     }
 }
 
-/// タグの種類。ファイル名にはこの宣言順で並べる（R-011）。
+/// タグの種類（R-038 で大分類・中分類・小分類を廃止し、日付とそれ以外だけにした）。
+/// ファイル名には日付タグを先頭に、残りをアルファベット順に並べる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TagKind {
     Date,
-    Major,
-    Middle,
-    Minor,
-    /// 語彙に未登録、または種類が未指定。
-    Unclassified,
+    Normal,
 }
 
-/// タグ名から種類を引く仕組み。語彙ファイル（S2）が実装する。
-/// 日付タグは書式で決まるため、実装側で判定する必要はない（[`kind_of`] が先に判定する）。
-pub trait KindResolver {
-    fn resolve(&self, tag: &TagName) -> TagKind;
-}
-
-/// 語彙を持たないときの既定。日付以外はすべて未分類。
-pub struct NoVocabulary;
-
-impl KindResolver for NoVocabulary {
-    fn resolve(&self, _tag: &TagName) -> TagKind {
-        TagKind::Unclassified
-    }
-}
-
-/// 日付タグを優先して種類を決める。
-pub fn kind_of(tag: &TagName, resolver: &impl KindResolver) -> TagKind {
+pub fn kind_of(tag: &TagName) -> TagKind {
     if tag.is_date() {
         TagKind::Date
     } else {
-        resolver.resolve(tag)
+        TagKind::Normal
     }
 }
 
-/// ファイル名に書く順序。種類順、同じ種類の中はアルファベット順（R-011・R-012）。
-pub fn compare(a: &TagName, b: &TagName, resolver: &impl KindResolver) -> Ordering {
-    kind_of(a, resolver)
-        .cmp(&kind_of(b, resolver))
-        .then_with(|| a.cmp(b))
+/// ファイル名に書く順序。日付タグが先、同じ種類の中はアルファベット順（R-038）。
+pub fn compare(a: &TagName, b: &TagName) -> Ordering {
+    kind_of(a).cmp(&kind_of(b)).then_with(|| a.cmp(b))
 }
 
 /// 並べ替えと重複除去を行い、ファイル名に書く順のタグ列にする。
-pub fn normalize(tags: &mut Vec<TagName>, resolver: &impl KindResolver) {
-    tags.sort_by(|a, b| compare(a, b, resolver));
+pub fn normalize(tags: &mut Vec<TagName>) {
+    tags.sort_by(compare);
     tags.dedup();
 }
 
@@ -278,20 +257,9 @@ mod tests {
         assert!(!t("iv").matches(&t("pj")));
     }
 
-    struct Vocab;
-    impl KindResolver for Vocab {
-        fn resolve(&self, tag: &TagName) -> TagKind {
-            match tag.as_str() {
-                "pb" | "pa" => TagKind::Major,
-                "iv" => TagKind::Middle,
-                "dr" => TagKind::Minor,
-                _ => TagKind::Unclassified,
-            }
-        }
-    }
-
     #[test]
     fn ordering() {
+        // 日付タグが先頭、残りはアルファベット順（R-038）
         let mut tags = vec![
             t("zz"),
             t("dr"),
@@ -301,17 +269,10 @@ mod tests {
             t("pa"),
             t("aa"),
             t("iv"),
+            t("r07"),
         ];
-        normalize(&mut tags, &Vocab);
+        normalize(&mut tags);
         let names: Vec<_> = tags.iter().map(TagName::as_str).collect();
-        assert_eq!(names, ["y26", "pa", "pb", "iv", "dr", "aa", "zz"]);
-    }
-
-    #[test]
-    fn ordering_without_vocabulary() {
-        let mut tags = vec![t("iv"), t("r08"), t("ab")];
-        normalize(&mut tags, &NoVocabulary);
-        let names: Vec<_> = tags.iter().map(TagName::as_str).collect();
-        assert_eq!(names, ["r08", "ab", "iv"]);
+        assert_eq!(names, ["r07", "y26", "aa", "dr", "iv", "pa", "pb", "zz"]);
     }
 }

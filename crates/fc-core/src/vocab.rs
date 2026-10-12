@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
 
-use crate::tag::{KindResolver, TagKind, TagName};
+use crate::tag::TagName;
 
 /// `vocabulary.toml` をそのまま読んだ形。
 #[derive(Debug, Default, Deserialize)]
@@ -21,26 +21,6 @@ pub struct TagInfo {
     pub label: Option<String>,
     pub color: Option<String>,
     pub aliases: Vec<String>,
-    pub kind: Option<KindName>,
-}
-
-/// 語彙ファイルで指定できる種類。日付は書式で決まるため指定できない。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum KindName {
-    Major,
-    Middle,
-    Minor,
-}
-
-impl From<KindName> for TagKind {
-    fn from(k: KindName) -> Self {
-        match k {
-            KindName::Major => TagKind::Major,
-            KindName::Middle => TagKind::Middle,
-            KindName::Minor => TagKind::Minor,
-        }
-    }
 }
 
 /// 検証済みの語彙。
@@ -56,11 +36,6 @@ impl Vocabulary {
         let mut vocab = Self::default();
         for (key, info) in raw.tags {
             let tag = TagName::new(&key).map_err(|e| format!("タグ {key:?}: {e}"))?;
-            if tag.is_date() && info.kind.is_some() {
-                return Err(format!(
-                    "タグ {key:?} は日付タグのため kind を指定できません"
-                ));
-            }
             for alias in &info.aliases {
                 if let Some(other) = vocab.aliases.insert(alias.clone(), tag.clone()) {
                     return Err(format!(
@@ -92,19 +67,9 @@ impl Vocabulary {
     }
 }
 
-impl KindResolver for Vocabulary {
-    fn resolve(&self, tag: &TagName) -> TagKind {
-        self.tags
-            .get(tag)
-            .and_then(|info| info.kind)
-            .map_or(TagKind::Unclassified, TagKind::from)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tag::kind_of;
 
     fn load(text: &str) -> Result<Vocabulary, String> {
         Vocabulary::from_raw(toml::from_str(text).unwrap())
@@ -116,20 +81,14 @@ mod tests {
             r#"
 [tags.pa]
 label = "プロジェクト α"
-kind = "major"
 
 [tags.iv]
 label = "請求書"
-kind = "middle"
 aliases = ["invoice", "請求書"]
 "#,
         )
         .unwrap();
         let t = |s| TagName::new(s).unwrap();
-        assert_eq!(kind_of(&t("pa"), &v), TagKind::Major);
-        assert_eq!(kind_of(&t("iv"), &v), TagKind::Middle);
-        assert_eq!(kind_of(&t("ot"), &v), TagKind::Unclassified);
-        assert_eq!(kind_of(&t("y26"), &v), TagKind::Date);
         assert_eq!(v.resolve_input("請求書"), Some(t("iv")));
         assert_eq!(v.resolve_input("invoice"), Some(t("iv")));
         assert_eq!(v.resolve_input("iv"), Some(t("iv")));
@@ -141,8 +100,8 @@ aliases = ["invoice", "請求書"]
     #[test]
     fn rejects_bad_entries() {
         assert!(load("[tags.Bad]\n").is_err());
-        assert!(load("[tags.r08]\nkind = \"major\"\n").is_err());
+        // 廃止した kind（大分類・中分類・小分類。R-038）が残っていても無視して読む
+        assert!(load("[tags.wk]\nkind = \"major\"\n").is_ok());
         assert!(load("[tags.a]\naliases=[\"x\"]\n[tags.b]\naliases=[\"x\"]\n").is_err());
-        assert!(toml::from_str::<RawVocabulary>("[tags.a]\nkind = \"date\"\n").is_err());
     }
 }

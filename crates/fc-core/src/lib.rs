@@ -20,7 +20,7 @@ pub mod validate;
 pub mod vocab;
 
 pub use filename::TaggedName;
-pub use tag::{KindResolver, TagKind, TagName};
+pub use tag::{TagKind, TagName};
 
 #[cfg(test)]
 mod test_util {

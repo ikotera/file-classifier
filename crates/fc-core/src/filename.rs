@@ -2,7 +2,7 @@
 //!
 //! 書式: `<元の名前>{<tag1>_<tag2>}.<拡張子>`
 
-use crate::tag::{KindResolver, TagName, normalize};
+use crate::tag::{TagName, normalize};
 
 /// 1つの拡張子として扱う複合拡張子（§4.2）。小文字で比較する。
 const COMPOUND_EXTENSIONS: [&str; 4] = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"];
@@ -37,8 +37,8 @@ impl<'a> TaggedName<'a> {
     }
 
     /// タグを差し替えたファイル名を作る。タグは並べ替えと重複除去をしてから書く。
-    pub fn with_tags(&self, mut tags: Vec<TagName>, resolver: &impl KindResolver) -> String {
-        normalize(&mut tags, resolver);
+    pub fn with_tags(&self, mut tags: Vec<TagName>) -> String {
+        normalize(&mut tags);
         format_name(self.base, &tags, self.ext)
     }
 
@@ -105,7 +105,6 @@ fn split_tag_block(stem: &str) -> Option<(&str, Vec<TagName>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tag::{NoVocabulary, TagKind};
 
     fn tags(names: &[&str]) -> Vec<TagName> {
         names.iter().map(|s| TagName::new(s).unwrap()).collect()
@@ -185,10 +184,7 @@ mod tests {
         let p = parse("backup{y26}.tar.gz");
         assert_eq!((p.base, p.ext), ("backup", ".tar.gz"));
         assert_eq!(parse("backup.TAR.ZST").ext, ".TAR.ZST");
-        assert_eq!(
-            parse("x.tar.bz2").with_tags(tags(&["iv"]), &NoVocabulary),
-            "x{iv}.tar.bz2"
-        );
+        assert_eq!(parse("x.tar.bz2").with_tags(tags(&["iv"])), "x{iv}.tar.bz2");
         // `.tar.gz` そのものはドットファイル
         assert_eq!(TaggedName::parse(".tar.gz", false), None);
     }
@@ -206,37 +202,21 @@ mod tests {
         assert_eq!((p.base, p.ext), ("project.2024", ""));
         assert_eq!(p.tags, tags(&["pa"]));
         let d = TaggedName::parse("photos.v2", true).unwrap();
-        assert_eq!(d.with_tags(tags(&["iv"]), &NoVocabulary), "photos.v2{iv}");
+        assert_eq!(d.with_tags(tags(&["iv"])), "photos.v2{iv}");
     }
 
     #[test]
     fn add_and_remove_tags() {
         let p = parse("memo.txt");
-        assert_eq!(
-            p.with_tags(tags(&["iv", "ab", "iv"]), &NoVocabulary),
-            "memo{ab_iv}.txt"
-        );
+        assert_eq!(p.with_tags(tags(&["iv", "ab", "iv"])), "memo{ab_iv}.txt");
         let p = parse("memo{iv}.txt");
-        assert_eq!(p.with_tags(Vec::new(), &NoVocabulary), "memo.txt");
+        assert_eq!(p.with_tags(Vec::new()), "memo.txt");
     }
 
     #[test]
-    fn ordering_follows_kind() {
-        struct V;
-        impl KindResolver for V {
-            fn resolve(&self, tag: &TagName) -> TagKind {
-                if tag.as_str() == "pj" {
-                    TagKind::Major
-                } else {
-                    TagKind::Unclassified
-                }
-            }
-        }
+    fn ordering_puts_dates_first() {
         let p = parse("a.pdf");
-        assert_eq!(
-            p.with_tags(tags(&["aa", "pj", "r08"]), &V),
-            "a{r08_pj_aa}.pdf"
-        );
+        assert_eq!(p.with_tags(tags(&["zz", "pj", "r08"])), "a{r08_pj_zz}.pdf");
     }
 
     #[test]
@@ -244,9 +224,9 @@ mod tests {
         // 「が」を分解形（NFD）で持つ名前も、そのまま保つ
         let nfd = "か\u{3099}いド.pdf";
         let p = parse(nfd);
-        let renamed = p.with_tags(tags(&["iv"]), &NoVocabulary);
+        let renamed = p.with_tags(tags(&["iv"]));
         assert_eq!(renamed, "か\u{3099}いド{iv}.pdf");
-        assert_eq!(parse(&renamed).with_tags(Vec::new(), &NoVocabulary), nfd);
+        assert_eq!(parse(&renamed).with_tags(Vec::new()), nfd);
     }
 
     #[test]
