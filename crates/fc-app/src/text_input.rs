@@ -723,7 +723,8 @@ mod tests {
         let s = "abあい"; // あ: 2..5、い: 5..8
         assert_eq!(safe_range(s, 3..6), 2..5);
         assert_eq!(safe_range(s, 6..100), 5..8);
-        assert_eq!(safe_range(s, 7..1), 1..5);
+        // 逆向きの範囲（IME から来うる）も正しい向きにする
+        assert_eq!(safe_range(s, Range { start: 7, end: 1 }), 1..5);
         assert_eq!(safe_range("", 3..4), 0..0);
     }
 }
