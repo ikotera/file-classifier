@@ -114,11 +114,11 @@ mod tests {
     fn kinds_and_aliases() {
         let v = load(
             r#"
-[tags.pj-alpha]
+[tags.pa]
 label = "プロジェクト α"
 kind = "major"
 
-[tags.inv]
+[tags.iv]
 label = "請求書"
 kind = "middle"
 aliases = ["invoice", "請求書"]
@@ -126,16 +126,16 @@ aliases = ["invoice", "請求書"]
         )
         .unwrap();
         let t = |s| TagName::new(s).unwrap();
-        assert_eq!(kind_of(&t("pj-alpha"), &v), TagKind::Major);
-        assert_eq!(kind_of(&t("inv"), &v), TagKind::Middle);
-        assert_eq!(kind_of(&t("other"), &v), TagKind::Unclassified);
-        assert_eq!(kind_of(&t("y2026"), &v), TagKind::Date);
-        assert_eq!(v.resolve_input("請求書"), Some(t("inv")));
-        assert_eq!(v.resolve_input("invoice"), Some(t("inv")));
-        assert_eq!(v.resolve_input("inv"), Some(t("inv")));
-        assert_eq!(v.resolve_input("new-tag"), Some(t("new-tag")));
+        assert_eq!(kind_of(&t("pa"), &v), TagKind::Major);
+        assert_eq!(kind_of(&t("iv"), &v), TagKind::Middle);
+        assert_eq!(kind_of(&t("ot"), &v), TagKind::Unclassified);
+        assert_eq!(kind_of(&t("y26"), &v), TagKind::Date);
+        assert_eq!(v.resolve_input("請求書"), Some(t("iv")));
+        assert_eq!(v.resolve_input("invoice"), Some(t("iv")));
+        assert_eq!(v.resolve_input("iv"), Some(t("iv")));
+        assert_eq!(v.resolve_input("nt"), Some(t("nt")));
         assert_eq!(v.resolve_input("Bad"), None);
-        assert_eq!(v.get(&t("inv")).unwrap().label.as_deref(), Some("請求書"));
+        assert_eq!(v.get(&t("iv")).unwrap().label.as_deref(), Some("請求書"));
     }
 
     #[test]

@@ -192,6 +192,10 @@ pub struct Workspace {
     pub(crate) ui: crate::ui_state::UiState,
     /// 列幅をドラッグ中なら、その列と、ドラッグ開始時のマウス位置・列幅（R-022）。
     col_drag: Option<(Column, f32, f32)>,
+    /// 自動タグのフォルダ名（タグの別名）。表示したフォルダと索引から集める（R-027・R-028）。
+    pub(crate) aliases: autotag::FolderAliases,
+    /// 直近に警告した、同じタグに異なるフォルダ名がある組の数（同じ警告を繰り返さないため）。
+    alias_conflicts_seen: usize,
 }
 
 /// 幅を変えられる列（R-022）。名前の列は残りの幅を使う。
@@ -302,6 +306,8 @@ impl Workspace {
             icon_cols: 1,
             ui: crate::ui_state::UiState::load(&ui_state_path),
             col_drag: None,
+            aliases: Default::default(),
+            alias_conflicts_seen: 0,
         };
         this.load(start, cx);
         this
@@ -342,6 +348,7 @@ impl Workspace {
                 match result {
                     Ok(entries) => {
                         this.tree.set_root(entries);
+                        this.note_aliases(cx);
                         this.restore_selection();
                         this.auto_expand(cx);
                         this.schedule_sizes(cx);
@@ -412,6 +419,7 @@ impl Workspace {
                 match lists {
                     (Ok(root_list), children) => {
                         this.tree.restore(root_list, children, selected, cursor);
+                        this.note_aliases(cx);
                         this.auto_expand(cx);
                         this.schedule_sizes(cx);
                         this.update_preview(cx);
@@ -487,6 +495,7 @@ impl Workspace {
                 .await;
             this.update(cx, |this, cx| {
                 this.tree.insert_children(&dir, result.unwrap_or_default());
+                this.note_aliases(cx);
                 this.auto_expand(cx);
                 this.schedule_sizes(cx);
                 cx.notify();
@@ -536,6 +545,32 @@ impl Workspace {
         if let Some(c) = self.tree.cursor {
             self.scroll_to_cursor(c);
         }
+    }
+
+    /// 表示中の自動タグのフォルダの名前を、タグの別名として記録する。
+    /// 同じタグに異なるフォルダ名が新たに見つかったら、変更を促す（R-028）。
+    pub(crate) fn note_aliases(&mut self, cx: &mut Context<Self>) {
+        for row in &self.tree.rows {
+            if row.entry.auto_tag {
+                self.aliases.add_folder(&row.entry.path);
+            }
+        }
+        let conflicts = self.aliases.conflicts();
+        if conflicts.len() > self.alias_conflicts_seen {
+            let text: Vec<String> = conflicts
+                .iter()
+                .map(|(t, names)| format!("{t}: {}", names.join("・")))
+                .collect();
+            self.set_message(
+                format!(
+                    "同じタグに異なるフォルダ名があります（{}）。フォルダ名かタグを変えてください",
+                    text.join("、")
+                ),
+                true,
+                cx,
+            );
+        }
+        self.alias_conflicts_seen = conflicts.len();
     }
 
     pub(crate) fn save_ui(&self) {
@@ -782,45 +817,36 @@ impl Workspace {
         };
         self.reload(renames, cx);
         if !retagged.is_empty() {
-            // 自動タグがオンのフォルダにタグを付けた・外したら、中のファイルへの付け直しを確認画面で提案する
-            self.request(Request::ApplyAutoTags { dirs: retagged }, window, cx);
+            // フォルダのタグが1つになった（自動タグのフォルダになった・タグが変わった）ら、
+            // 直下のファイルへの付与を確認画面で提案する（R-027）
+            self.request(
+                Request::ApplyAutoTags {
+                    dirs: retagged,
+                    recursive: false,
+                },
+                window,
+                cx,
+            );
         }
     }
 
     // ---- 自動タグ（R-010） ----
 
-    /// 選択中のフォルダの自動タグをオンにし、中のファイルへの付与を確認画面で提案する。
-    pub(crate) fn enable_auto_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dirs = self.selected_dirs();
-        for d in &dirs {
-            if let Err(e) = autotag::enable(d) {
-                return self.set_message(format!("自動タグをオンにできません: {e}"), true, cx);
-            }
-        }
-        self.reload(Vec::new(), cx);
-        self.request(Request::ApplyAutoTags { dirs }, window, cx);
-    }
-
-    /// 選択中のフォルダの自動タグをオフにする。付いたタグは外さない（Q6）。
-    pub(crate) fn disable_auto_tag(&mut self, cx: &mut Context<Self>) {
-        for d in self.selected_dirs() {
-            if let Err(e) = autotag::disable(&d) {
-                return self.set_message(format!("自動タグをオフにできません: {e}"), true, cx);
-            }
-        }
-        self.set_message(
-            "自動タグをオフにしました（付いたタグは残ります）",
-            false,
-            cx,
-        );
-        self.reload(Vec::new(), cx);
-    }
-
-    /// 選択中のフォルダの中のファイルに自動タグを付け直す。
-    pub(crate) fn reapply_auto_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dirs = self.selected_dirs();
+    /// 選択中の自動タグのフォルダのタグを、直下のファイルに付け直す。`recursive` ならサブフォルダの中にも付ける
+    /// （「サブフォルダへ継承」。R-027）。
+    pub(crate) fn reapply_auto_tag(
+        &mut self,
+        recursive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dirs: Vec<PathBuf> = self
+            .selected_dirs()
+            .into_iter()
+            .filter(|d| autotag::is_enabled(d))
+            .collect();
         if !dirs.is_empty() {
-            self.request(Request::ApplyAutoTags { dirs }, window, cx);
+            self.request(Request::ApplyAutoTags { dirs, recursive }, window, cx);
         }
     }
 

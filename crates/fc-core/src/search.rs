@@ -152,12 +152,12 @@ mod tests {
 
     #[test]
     fn parse_query() {
-        let q = Query::parse("報告 #inv  #y2026 PDF").unwrap();
+        let q = Query::parse("報告 #iv  #y26 PDF").unwrap();
         assert_eq!(q.words, ["報告", "pdf"]);
         assert_eq!(q.tags.len(), 2);
         assert!(Query::parse("#Bad").is_err());
         assert!(Query::parse("  # ").unwrap().is_empty());
-        assert_eq!(Query::text_terms("請求 #inv 2026 ＃r08"), "請求 2026");
+        assert_eq!(Query::text_terms("請求 #iv 2026 ＃r08"), "請求 2026");
     }
 
     #[test]
@@ -166,8 +166,8 @@ mod tests {
         let r = tmp.path();
         fs::create_dir_all(r.join("a/b")).unwrap();
         fs::create_dir_all(r.join("repo/.git")).unwrap();
-        fs::write(r.join("報告書{inv_r08}.pdf"), "").unwrap();
-        fs::write(r.join("a/b/月次報告{inv}.xlsx"), "").unwrap();
+        fs::write(r.join("報告書{iv_r08}.pdf"), "").unwrap();
+        fs::write(r.join("a/b/月次報告{iv}.xlsx"), "").unwrap();
         fs::write(r.join("a/memo.txt"), "").unwrap();
         fs::write(r.join("repo/報告.txt"), "").unwrap(); // Git 管理下は探さない
         // 分解形（NFD）の名前も見つかる
@@ -175,10 +175,10 @@ mod tests {
 
         assert_eq!(names(&run(r, "報告", 100)).len(), 3);
         assert_eq!(
-            names(&run(r, "報告 #inv", 100)),
-            ["報告書{inv_r08}.pdf", "月次報告{inv}.xlsx"]
+            names(&run(r, "報告 #iv", 100)),
+            ["報告書{iv_r08}.pdf", "月次報告{iv}.xlsx"]
         );
-        assert_eq!(names(&run(r, "#y2026", 100)), ["報告書{inv_r08}.pdf"]);
+        assert_eq!(names(&run(r, "#y26", 100)), ["報告書{iv_r08}.pdf"]);
         assert_eq!(names(&run(r, "がいド", 100)), ["か\u{3099}いド報告.txt"]);
         assert_eq!(names(&run(r, "MEMO", 100)), ["memo.txt"]);
         // フォルダ名も対象

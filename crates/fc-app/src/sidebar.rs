@@ -134,7 +134,19 @@ impl Workspace {
         for (ix, t) in self.registry.tags.iter().enumerate() {
             let add = t.name.clone();
             let remove = t.name.clone();
-            let label = self.vocab.get(&t.name).and_then(|i| i.label.clone());
+            // 表示名: 語彙の label、無ければ自動タグのフォルダ名（R-027）。異なるフォルダ名があれば ⚠
+            let conflict = self
+                .aliases
+                .conflicts()
+                .iter()
+                .any(|(tag, _)| *tag == t.name);
+            let label = self
+                .vocab
+                .get(&t.name)
+                .and_then(|i| i.label.clone())
+                .or_else(|| self.aliases.label(&t.name).map(str::to_owned))
+                .map(|l| if conflict { format!("⚠ {l}") } else { l })
+                .or_else(|| conflict.then(|| "⚠ フォルダ名が複数".to_owned()));
             pane = pane.child(
                 div()
                     .id(("tag", ix))
@@ -350,7 +362,11 @@ impl Workspace {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match self.vocab.resolve_input(word) {
+            match self
+                .vocab
+                .resolve_input(word)
+                .or_else(|| self.aliases.tag_for(word))
+            {
                 Some(tag) => tags.push(tag),
                 None => {
                     let reason = fc_core::TagName::new(word)
@@ -362,21 +378,13 @@ impl Workspace {
                 }
             }
         }
-        let long: Vec<String> = tags
-            .iter()
-            .filter(|t| t.exceeds_recommended_len())
-            .map(|t| t.to_string())
-            .collect();
         let added = tags
             .into_iter()
             .filter(|t| self.registry.add_tag(t.clone()))
             .count();
         self.save_registry(cx);
         self.close_dialog(window, cx);
-        let mut msg = format!("タグを {added} 件登録しました");
-        if !long.is_empty() {
-            msg += &format!("（{} は推奨の5文字を超えています）", long.join(", "));
-        }
+        let msg = format!("タグを {added} 件登録しました");
         self.set_message(msg, false, cx);
     }
 }

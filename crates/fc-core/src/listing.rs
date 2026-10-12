@@ -128,7 +128,7 @@ mod tests {
     fn lists_with_tags() {
         let tmp = tempdir();
         let r = tmp.path();
-        fs::write(r.join("b{inv_y2026}.pdf"), "12345").unwrap();
+        fs::write(r.join("b{iv_y26}.pdf"), "12345").unwrap();
         fs::write(r.join("A.txt"), "").unwrap();
         fs::write(r.join(".hidden"), "").unwrap();
         fs::create_dir(r.join("dir{pj}")).unwrap();
@@ -140,10 +140,9 @@ mod tests {
         assert!(list[2].is_dir());
         assert_eq!(list[2].size, None);
         assert_eq!(list[2].tags[0].as_str(), "pj");
-        assert!(!list[2].auto_tag);
-        crate::autotag::enable(&r.join("dir{pj}")).unwrap();
-        assert!(list_dir(r).unwrap()[2].auto_tag);
-        let e = entry_for(&r.join("b{inv_y2026}.pdf")).unwrap();
+        // タグが1つだけのフォルダは自動タグのフォルダ
+        assert!(list[2].auto_tag);
+        let e = entry_for(&r.join("b{iv_y26}.pdf")).unwrap();
         assert_eq!(
             (e.display_name.as_str(), e.tags.len(), e.size),
             ("b.pdf", 2, Some(5))

@@ -98,7 +98,7 @@ mod tests {
     #[test]
     fn search() {
         assert_eq!(
-            search_term(Path::new("/x/報告書{inv_r08}.pdf"), false),
+            search_term(Path::new("/x/報告書{iv_r08}.pdf"), false),
             "報告書"
         );
         assert_eq!(

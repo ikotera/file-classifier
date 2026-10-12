@@ -332,9 +332,9 @@ mod tests {
         let before = listing(&root);
         let journal = Journal::new(tmp.path().join("journal.jsonl"));
 
-        let outcome = execute(&add(&root, &[nfd, "b.txt"], "inv"), &journal, None).unwrap();
+        let outcome = execute(&add(&root, &[nfd, "b.txt"], "iv"), &journal, None).unwrap();
         assert_eq!(outcome.done.len(), 2);
-        assert_eq!(listing(&root), ["b{inv}.txt", "か\u{3099}いド{inv}.pdf"]);
+        assert_eq!(listing(&root), ["b{iv}.txt", "か\u{3099}いド{iv}.pdf"]);
 
         let (_, outcome) = undo(&journal, None).unwrap();
         assert_eq!(outcome.done.len(), 2);
@@ -354,10 +354,10 @@ mod tests {
             fs::write(root.join(f), "").unwrap();
         }
         let journal = Journal::new(root.join("data/journal.jsonl"));
-        let outcome = execute(&add(root, &["a", "b", "c"], "x"), &journal, Some(2)).unwrap();
+        let outcome = execute(&add(root, &["a", "b", "c"], "xx"), &journal, Some(2)).unwrap();
         assert_eq!((outcome.done.len(), outcome.remaining), (2, 1));
         // 同じ要求を計画し直すと、済んだ件は変更なしになる（ジャーナルのある data は除外）
-        let plan = add(root, &["a{x}", "b{x}", "c"], "x");
+        let plan = add(root, &["a{xx}", "b{xx}", "c"], "xx");
         assert_eq!((plan.ready_count(), plan.unchanged), (1, 2));
     }
 
@@ -367,14 +367,14 @@ mod tests {
         let root = tmp.path();
         fs::write(root.join("a"), "").unwrap();
         let journal = Journal::new(root.join("data/journal.jsonl"));
-        let plan = add(root, &["a"], "x");
+        let plan = add(root, &["a"], "xx");
         // 計画後に同名ファイルができた
-        fs::write(root.join("a{x}"), "other").unwrap();
+        fs::write(root.join("a{xx}"), "other").unwrap();
         let outcome = execute(&plan, &journal, None).unwrap();
         assert_eq!(outcome.failed.len(), 1);
-        assert_eq!(fs::read_to_string(root.join("a{x}")).unwrap(), "other"); // 上書きしない
+        assert_eq!(fs::read_to_string(root.join("a{xx}")).unwrap(), "other"); // 上書きしない
 
-        fs::remove_file(root.join("a{x}")).unwrap();
+        fs::remove_file(root.join("a{xx}")).unwrap();
         let (_, outcome) = retry(&journal, None, None).unwrap();
         assert_eq!(outcome.done.len(), 1);
         assert!(matches!(
@@ -409,11 +409,11 @@ mod tests {
         fs::write(root.join("a"), "").unwrap();
         fs::write(root.join("b"), "").unwrap();
         let journal = Journal::new(root.join("data/journal.jsonl"));
-        let op = execute(&add(root, &["a", "b"], "x"), &journal, None)
+        let op = execute(&add(root, &["a", "b"], "xx"), &journal, None)
             .unwrap()
             .op_id
             .unwrap();
-        fs::remove_file(root.join("a{x}")).unwrap();
+        fs::remove_file(root.join("a{xx}")).unwrap();
         let (plan, outcome) = undo(&journal, Some(&op)).unwrap();
         assert_eq!(outcome.done.len(), 1);
         assert_eq!(

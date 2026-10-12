@@ -142,28 +142,28 @@ mod tests {
 
     #[test]
     fn clean_rename_has_no_issues() {
-        assert!(check_rename("memo.txt", "memo{inv}.txt").is_empty());
+        assert!(check_rename("memo.txt", "memo{iv}.txt").is_empty());
     }
 
     #[test]
     fn length_limits() {
-        // ASCII 250 文字 + `{inv}` で 255 を超える
+        // ASCII 250 文字 + `{iv}` で 255 を超える
         let base = "a".repeat(250);
-        let issues = check_rename(&format!("{base}.txt"), &format!("{base}{{inv}}.txt"));
+        let issues = check_rename(&format!("{base}.txt"), &format!("{base}{{iv}}.txt"));
         assert!(
             issues
                 .iter()
-                .any(|i| i.problem == NameProblem::TooLongUtf8(259))
+                .any(|i| i.problem == NameProblem::TooLongUtf8(258))
         );
         assert!(has_error(&issues));
 
         // 日本語は UTF-8 で 3 バイト、UTF-16 で 1 単位
         let jp = "あ".repeat(84); // 252 バイト
-        let issues = check_rename(&jp, &format!("{jp}{{inv}}"));
+        let issues = check_rename(&jp, &format!("{jp}{{iv}}"));
         assert!(matches!(
             issues[..],
             [Issue {
-                problem: NameProblem::TooLongUtf8(257),
+                problem: NameProblem::TooLongUtf8(256),
                 severity: Severity::Error
             }]
         ));
@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn existing_problems_are_warnings() {
-        let issues = check_rename("a:b.txt", "a:b{inv}.txt");
+        let issues = check_rename("a:b.txt", "a:b{iv}.txt");
         assert_eq!(
             issues,
             vec![Issue {
@@ -196,15 +196,15 @@ mod tests {
         assert!(problems("con.txt").contains(&NameProblem::Reserved));
         assert!(problems("Lpt9.tar.gz").contains(&NameProblem::Reserved));
         assert!(!problems("CONSOLE.txt").contains(&NameProblem::Reserved));
-        assert!(!problems("CON{inv}.txt").contains(&NameProblem::Reserved));
+        assert!(!problems("CON{iv}.txt").contains(&NameProblem::Reserved));
         // タグを外して予約名になる場合はエラー
-        assert!(has_error(&check_rename("CON{inv}.txt", "CON.txt")));
+        assert!(has_error(&check_rename("CON{iv}.txt", "CON.txt")));
     }
 
     #[test]
     fn trailing_space_or_dot() {
-        assert!(has_error(&check_rename("a {inv}", "a ")));
-        assert!(!has_error(&check_rename("a ", "a {inv}")));
+        assert!(has_error(&check_rename("a {iv}", "a ")));
+        assert!(!has_error(&check_rename("a ", "a {iv}")));
     }
 
     #[test]

@@ -117,17 +117,17 @@ mod tests {
 
     #[test]
     fn parse_basic() {
-        let p = parse("報告書{pj-alpha_inv_y2026}.pdf");
+        let p = parse("報告書{pa_iv_y26}.pdf");
         assert_eq!(p.base, "報告書");
-        assert_eq!(p.tags, tags(&["pj-alpha", "inv", "y2026"]));
+        assert_eq!(p.tags, tags(&["pa", "iv", "y26"]));
         assert_eq!(p.ext, ".pdf");
     }
 
     #[test]
     fn parse_without_extension() {
-        let p = parse("README{draft}");
+        let p = parse("README{dr}");
         assert_eq!((p.base, p.ext), ("README", ""));
-        assert_eq!(p.tags, tags(&["draft"]));
+        assert_eq!(p.tags, tags(&["dr"]));
     }
 
     #[test]
@@ -143,7 +143,7 @@ mod tests {
             "資料{最終版}.pdf",
             "a{}.txt",
             "a{Inv}.txt",
-            "a{inv_}.txt",
+            "a{iv_}.txt",
             "a{1st}.txt",
         ] {
             let p = parse(name);
@@ -154,23 +154,23 @@ mod tests {
 
     #[test]
     fn last_block_wins() {
-        let p = parse("a{x}b{inv}.txt");
+        let p = parse("a{x}b{iv}.txt");
         assert_eq!(p.base, "a{x}b");
-        assert_eq!(p.tags, tags(&["inv"]));
+        assert_eq!(p.tags, tags(&["iv"]));
     }
 
     #[test]
     fn block_must_be_right_before_extension() {
-        let p = parse("a{inv} copy.txt");
+        let p = parse("a{iv} copy.txt");
         assert!(p.tags.is_empty());
-        assert_eq!(p.base, "a{inv} copy");
+        assert_eq!(p.base, "a{iv} copy");
     }
 
     #[test]
     fn empty_base_is_not_tagged() {
-        let p = parse("{inv}.txt");
+        let p = parse("{iv}.txt");
         assert!(p.tags.is_empty());
-        assert_eq!(p.base, "{inv}");
+        assert_eq!(p.base, "{iv}");
     }
 
     #[test]
@@ -182,12 +182,12 @@ mod tests {
 
     #[test]
     fn compound_extension() {
-        let p = parse("backup{y2026}.tar.gz");
+        let p = parse("backup{y26}.tar.gz");
         assert_eq!((p.base, p.ext), ("backup", ".tar.gz"));
         assert_eq!(parse("backup.TAR.ZST").ext, ".TAR.ZST");
         assert_eq!(
-            parse("x.tar.bz2").with_tags(tags(&["inv"]), &NoVocabulary),
-            "x{inv}.tar.bz2"
+            parse("x.tar.bz2").with_tags(tags(&["iv"]), &NoVocabulary),
+            "x{iv}.tar.bz2"
         );
         // `.tar.gz` そのものはドットファイル
         assert_eq!(TaggedName::parse(".tar.gz", false), None);
@@ -195,28 +195,28 @@ mod tests {
 
     #[test]
     fn dot_inside_name() {
-        let p = parse("v1.2{inv}");
+        let p = parse("v1.2{iv}");
         assert_eq!((p.base, p.ext), ("v1.2", ""));
         assert_eq!(parse("v1.2 final").ext, "");
     }
 
     #[test]
     fn directories_have_no_extension() {
-        let p = TaggedName::parse("project.2024{pj-a}", true).unwrap();
+        let p = TaggedName::parse("project.2024{pa}", true).unwrap();
         assert_eq!((p.base, p.ext), ("project.2024", ""));
-        assert_eq!(p.tags, tags(&["pj-a"]));
+        assert_eq!(p.tags, tags(&["pa"]));
         let d = TaggedName::parse("photos.v2", true).unwrap();
-        assert_eq!(d.with_tags(tags(&["inv"]), &NoVocabulary), "photos.v2{inv}");
+        assert_eq!(d.with_tags(tags(&["iv"]), &NoVocabulary), "photos.v2{iv}");
     }
 
     #[test]
     fn add_and_remove_tags() {
         let p = parse("memo.txt");
         assert_eq!(
-            p.with_tags(tags(&["inv", "abc", "inv"]), &NoVocabulary),
-            "memo{abc_inv}.txt"
+            p.with_tags(tags(&["iv", "ab", "iv"]), &NoVocabulary),
+            "memo{ab_iv}.txt"
         );
-        let p = parse("memo{inv}.txt");
+        let p = parse("memo{iv}.txt");
         assert_eq!(p.with_tags(Vec::new(), &NoVocabulary), "memo.txt");
     }
 
@@ -234,8 +234,8 @@ mod tests {
         }
         let p = parse("a.pdf");
         assert_eq!(
-            p.with_tags(tags(&["aaa", "pj", "r08"]), &V),
-            "a{r08_pj_aaa}.pdf"
+            p.with_tags(tags(&["aa", "pj", "r08"]), &V),
+            "a{r08_pj_aa}.pdf"
         );
     }
 
@@ -244,31 +244,31 @@ mod tests {
         // 「が」を分解形（NFD）で持つ名前も、そのまま保つ
         let nfd = "か\u{3099}いド.pdf";
         let p = parse(nfd);
-        let renamed = p.with_tags(tags(&["inv"]), &NoVocabulary);
-        assert_eq!(renamed, "か\u{3099}いド{inv}.pdf");
+        let renamed = p.with_tags(tags(&["iv"]), &NoVocabulary);
+        assert_eq!(renamed, "か\u{3099}いド{iv}.pdf");
         assert_eq!(parse(&renamed).with_tags(Vec::new(), &NoVocabulary), nfd);
     }
 
     #[test]
     fn replace_extension() {
-        assert_eq!(parse("a{inv}.pdf").with_ext(".zip"), "a{inv}.zip");
-        assert_eq!(parse("a{inv}.zip").with_ext(""), "a{inv}");
+        assert_eq!(parse("a{iv}.pdf").with_ext(".zip"), "a{iv}.zip");
+        assert_eq!(parse("a{iv}.zip").with_ext(""), "a{iv}");
         let d = TaggedName::parse("フォルダ{pj}", true).unwrap();
         assert_eq!(d.with_ext(".rar"), "フォルダ{pj}.rar");
     }
 
     #[test]
     fn rename_base_keeps_tags() {
-        let p = parse("old{inv_y2026}.pdf");
-        assert_eq!(p.with_base("new"), "new{inv_y2026}.pdf");
+        let p = parse("old{iv_y26}.pdf");
+        assert_eq!(p.with_base("new"), "new{iv_y26}.pdf");
     }
 
     #[test]
     fn round_trip() {
         for name in [
-            "a{inv}.pdf",
-            "README{draft_x}",
-            "x{y2026}.tar.xz",
+            "a{iv}.pdf",
+            "README{dr_x}",
+            "x{y26}.tar.xz",
             "plain.txt",
             "資料{最終版}.pdf",
         ] {

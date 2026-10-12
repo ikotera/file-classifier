@@ -306,24 +306,24 @@ mod tests {
         let d = workdir("zip");
         fs::create_dir_all(d.join("資料{pj}/sub")).unwrap();
         fs::write(d.join("資料{pj}/sub/a.txt"), "a").unwrap();
-        fs::write(d.join("報告書{inv}.pdf"), "pdf").unwrap();
+        fs::write(d.join("報告書{iv}.pdf"), "pdf").unwrap();
 
         let z = compress(&d.join("資料{pj}"), Format::Zip).unwrap();
         assert_eq!(z, d.join("資料{pj}.zip"));
-        let f = compress(&d.join("報告書{inv}.pdf"), Format::Zip).unwrap();
-        assert_eq!(f, d.join("報告書{inv}.zip"));
+        let f = compress(&d.join("報告書{iv}.pdf"), Format::Zip).unwrap();
+        assert_eq!(f, d.join("報告書{iv}.zip"));
         // 同名があれば作らない
-        assert!(compress(&d.join("報告書{inv}.pdf"), Format::Zip).is_err());
+        assert!(compress(&d.join("報告書{iv}.pdf"), Format::Zip).is_err());
 
         // 元を消してから解凍すると、元と同じ名前で戻る
         fs::remove_dir_all(d.join("資料{pj}")).unwrap();
-        fs::remove_file(d.join("報告書{inv}.pdf")).unwrap();
+        fs::remove_file(d.join("報告書{iv}.pdf")).unwrap();
         assert_eq!(extract(&z).unwrap(), d.join("資料{pj}"));
         assert_eq!(
             fs::read_to_string(d.join("資料{pj}/sub/a.txt")).unwrap(),
             "a"
         );
-        assert_eq!(extract(&f).unwrap(), d.join("報告書{inv}.pdf"));
+        assert_eq!(extract(&f).unwrap(), d.join("報告書{iv}.pdf"));
         // 中身と同じ名前が既にあれば、アーカイブ名のフォルダにまとめる。それも使われていれば番号を付ける
         assert_eq!(extract(&z).unwrap(), d.join("資料 2{pj}"));
         assert!(d.join("資料 2{pj}/資料{pj}/sub/a.txt").is_file());

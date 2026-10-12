@@ -138,7 +138,7 @@ mod tests {
         assert!(!r.add_folder("/a".into()));
         r.add_folder("/b".into());
         assert_eq!(r.folders[1].key.as_deref(), Some("2"));
-        r.add_tag(t("inv"));
+        r.add_tag(t("iv"));
         // 手で変えたキーは避ける
         r.tags[0].add_key = Some("s".into());
         r.tags[0].remove_key = Some("shift-s".into());
@@ -150,7 +150,7 @@ mod tests {
             ),
             (Some("a"), Some("shift-a"))
         );
-        r.add_tag(t("tax"));
+        r.add_tag(t("tx"));
         assert_eq!(r.tags[2].add_key.as_deref(), Some("d"));
     }
 
@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(Registry::load(&path).unwrap(), Registry::default());
         let mut r = Registry::default();
         r.add_folder("/x/作業".into());
-        r.add_tag(t("inv"));
+        r.add_tag(t("iv"));
         r.save(&path).unwrap();
         assert_eq!(Registry::load(&path).unwrap(), r);
         std::fs::write(&path, "[[tags]]\nname = \"Bad\"\n").unwrap();
@@ -171,10 +171,10 @@ mod tests {
     #[test]
     fn follows_renames() {
         let mut r = Registry::default();
-        r.add_folder("/w/work/tax".into());
+        r.add_folder("/w/wk/tx".into());
         r.add_folder("/w/other".into());
-        assert!(r.apply_renames(&[("/w/work".into(), "/w/work{work}".into())]));
-        assert_eq!(r.folders[0].path, PathBuf::from("/w/work{work}/tax"));
+        assert!(r.apply_renames(&[("/w/wk".into(), "/w/wk{wk}".into())]));
+        assert_eq!(r.folders[0].path, PathBuf::from("/w/wk{wk}/tx"));
         assert!(r.apply_renames(&[("/w/other".into(), "/w/other{x}".into())]));
         assert_eq!(r.folders[1].path, PathBuf::from("/w/other{x}"));
         assert!(!r.apply_renames(&[("/zzz".into(), "/yyy".into())]));

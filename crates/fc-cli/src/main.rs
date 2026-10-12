@@ -88,12 +88,13 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AutoAction {
-    /// 自動タグをオンにし、中のファイルに今あるタグを付ける
-    On { dir: PathBuf },
-    /// 自動タグをオフにする（付いたタグは外さない）
-    Off { dir: PathBuf },
-    /// 中のファイルに自動タグを付け直す
-    Apply { dir: PathBuf },
+    /// 自動タグのフォルダ（名前{tg}）のタグを直下のファイルに付ける
+    Apply {
+        dir: PathBuf,
+        /// サブフォルダの中のファイルにも付ける（サブフォルダへ継承）
+        #[arg(short, long)]
+        recursive: bool,
+    },
     /// オンかどうかと、中のファイルに付くタグを表示する
     Status { dir: PathBuf },
 }
@@ -146,9 +147,6 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
         Command::Parse { .. } => unreachable!("処理済み"),
         Command::Add { tags, paths } => {
             let tags = parse_tags(tags, &env.vocab)?;
-            for t in tags.iter().filter(|t| t.exceeds_recommended_len()) {
-                eprintln!("注意: タグ {t} は推奨の長さ（5文字）を超えています");
-            }
             Request::AddTags {
                 targets: absolute_all(paths)?,
                 tags,
@@ -167,36 +165,22 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
             dest: absolute(dest)?,
         },
         Command::Auto { action } => match action {
-            AutoAction::On { dir } => {
-                let dir = absolute(dir)?;
-                if !cli.dry_run {
-                    autotag::enable(&dir).map_err(|e| e.to_string())?;
-                    println!("自動タグをオンにしました: {}", dir.display());
-                }
-                Request::ApplyAutoTags { dirs: vec![dir] }
-            }
-            AutoAction::Off { dir } => {
-                let dir = absolute(dir)?;
-                autotag::disable(&dir).map_err(|e| e.to_string())?;
-                println!(
-                    "自動タグをオフにしました（付いたタグは残ります）: {}",
-                    dir.display()
-                );
-                return Ok(ExitCode::SUCCESS);
-            }
-            AutoAction::Apply { dir } => Request::ApplyAutoTags {
+            AutoAction::Apply { dir, recursive } => Request::ApplyAutoTags {
                 dirs: vec![absolute(dir)?],
+                recursive: *recursive,
             },
             AutoAction::Status { dir } => {
                 let dir = absolute(dir)?;
-                let state = if autotag::is_enabled(&dir) {
-                    "オン"
-                } else {
-                    "オフ"
-                };
-                let tags = autotag::tags_for_contents_of(&dir);
-                println!("{}: 自動タグ {state}", dir.display());
-                println!("中のファイルに付くタグ: {}", join_tags(&tags));
+                match autotag::auto_tag_of(&dir) {
+                    Some(tag) => println!(
+                        "{}: 自動タグのフォルダ（直下のファイルに {tag} を付ける）",
+                        dir.display()
+                    ),
+                    None => println!(
+                        "{}: 自動タグのフォルダではありません（タグが1つだけのフォルダが対象）",
+                        dir.display()
+                    ),
+                }
                 return Ok(ExitCode::SUCCESS);
             }
         },
@@ -392,17 +376,6 @@ fn parse_tags(input: &str, vocab: &Vocabulary) -> Result<Vec<TagName>, String> {
                 Ok(tags)
             }
         })
-}
-
-fn join_tags(tags: &[TagName]) -> String {
-    if tags.is_empty() {
-        "（なし）".into()
-    } else {
-        tags.iter()
-            .map(TagName::as_str)
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
 }
 
 /// 見えているパスを保つため、シンボリックリンクは解決せず絶対パスにだけする。

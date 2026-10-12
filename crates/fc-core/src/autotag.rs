@@ -1,56 +1,113 @@
-//! フォルダ単位の自動タグ（R-010、Q6）。
+//! フォルダ単位の自動タグ（R-010、R-027、Q10）。
 //!
-//! 自動タグをオンにしたフォルダのタグを、その中（下の階層を含む）のファイル名に実際に書き込む。
-//! 既定はオフで、フォルダごとにオンにする。オンかどうかはフォルダ内の目印ファイル
-//! [`MARKER_FILE`] で表す。フォルダ名にタグを付けるとパスが変わるため、パスで覚える方式だと
-//! 対応が切れる。目印ファイルならアプリ外でのリネームや、SMB 越しに別の Mac から見ても保たれる。
+//! タグが1つだけ付いたフォルダ（`仕事{wk}`）は自動タグのフォルダで、そのタグを直下のファイル名に
+//! 書き込む。付けるのは、アプリでそのフォルダへ移したとき、フォルダにタグを付けたとき（確認画面で提案）、
+//! 手動で付け直したとき。サブフォルダの中のファイルへは自動では付けず、UI の「サブフォルダへ継承」で付ける。
+//!
+//! 自動タグのフォルダの名前（タグを除いた部分。上の例では「仕事」）は、そのタグの別名として扱う。
+//! 同じタグに異なるフォルダ名があると混乱するため、[`FolderAliases::conflicts`] で検出して変更を促す（R-028）。
 //!
 //! ファイルを自動タグのフォルダから外へ移しても、付いたタグは外さない（Q6: 想定どおり）。
 
-use std::io;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::exclude::Exclusions;
 use crate::filename::TaggedName;
 use crate::tag::TagName;
 
-/// 自動タグをオンにしたフォルダに置く目印ファイル（ドットファイルなのでタグ付け対象外）。
-pub const MARKER_FILE: &str = ".fc-autotag";
+/// フォルダが自動タグのフォルダなら、そのタグ（フォルダ名のタグがちょうど1つのとき）。
+pub fn auto_tag_of(dir: &Path) -> Option<TagName> {
+    let name = dir.file_name()?.to_str()?;
+    let parsed = TaggedName::parse(name, true)?;
+    match parsed.tags.as_slice() {
+        [tag] => Some(tag.clone()),
+        _ => None,
+    }
+}
 
 pub fn is_enabled(dir: &Path) -> bool {
-    dir.join(MARKER_FILE).is_file()
+    auto_tag_of(dir).is_some()
 }
 
-/// 自動タグをオンにする（目印ファイルを作る）。
-pub fn enable(dir: &Path) -> io::Result<()> {
-    std::fs::write(
-        dir.join(MARKER_FILE),
-        "file-classifier: このフォルダのタグを中のファイルに自動で付けます。消すとオフになります。\n",
-    )
-}
-
-/// 自動タグをオフにする（目印ファイルを消す）。既に付いたタグは外さない。
-pub fn disable(dir: &Path) -> io::Result<()> {
-    match std::fs::remove_file(dir.join(MARKER_FILE)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
-/// `dir` 自身と祖先のうち、自動タグがオンのフォルダのタグを集める。
-/// `dir` の中に置かれるファイルに付くべきタグになる。
+/// `dir` の直下に置かれるファイルに付くべきタグ（自動タグのフォルダでなければ空）。
 pub fn tags_for_contents_of(dir: &Path) -> Vec<TagName> {
-    let mut tags = Vec::new();
-    for d in dir.ancestors().filter(|d| is_enabled(d)) {
-        if let Some(parsed) = d
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| TaggedName::parse(n, true))
+    auto_tag_of(dir).into_iter().collect()
+}
+
+/// `dir` の直下のファイル（フォルダと隠しファイルは含まない）。
+pub fn direct_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_ok_and(|t| t.is_file())
+                && !e.file_name().to_string_lossy().starts_with('.')
+        })
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    files
+}
+
+/// 自動タグのフォルダの名前と、タグの対応（フォルダ名をタグの別名として扱う）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderAliases {
+    names: BTreeMap<TagName, BTreeSet<String>>,
+}
+
+impl FolderAliases {
+    /// フォルダを1つ調べ、自動タグのフォルダなら名前を記録する。
+    pub fn add_folder(&mut self, dir: &Path) {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let Some(parsed) = TaggedName::parse(name, true) else {
+            return;
+        };
+        if let [tag] = parsed.tags.as_slice()
+            && !parsed.base.trim().is_empty()
         {
-            tags.extend(parsed.tags);
+            self.names
+                .entry(tag.clone())
+                .or_default()
+                .insert(parsed.base.trim().to_owned());
         }
     }
-    tags
+
+    /// タグの表示名（フォルダ名）。異なる名前が複数あれば `None`（どれとも決められないため）。
+    pub fn label(&self, tag: &TagName) -> Option<&str> {
+        let names = self.names.get(tag)?;
+        (names.len() == 1)
+            .then(|| names.iter().next().map(String::as_str))
+            .flatten()
+    }
+
+    /// 入力された語がフォルダ名なら、そのタグ。複数のタグに同じ名前があれば `None`。
+    pub fn tag_for(&self, name: &str) -> Option<TagName> {
+        let mut found = self
+            .names
+            .iter()
+            .filter(|(_, ns)| ns.contains(name))
+            .map(|(t, _)| t);
+        let first = found.next()?.clone();
+        found.next().is_none().then_some(first)
+    }
+
+    /// 同じタグに異なるフォルダ名があるもの（R-028。フォルダ名かタグの変更を促す）。
+    pub fn conflicts(&self) -> Vec<(TagName, Vec<String>)> {
+        self.names
+            .iter()
+            .filter(|(_, ns)| ns.len() > 1)
+            .map(|(t, ns)| (t.clone(), ns.iter().cloned().collect()))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
 }
 
 /// `root` の下のファイル（フォルダは含まない）を列挙する。対象外のフォルダには立ち入らない。
@@ -81,32 +138,59 @@ pub fn walk_files(root: &Path, exclusions: &mut Exclusions) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::tempdir;
     use std::fs;
 
-    #[test]
-    fn collects_tags_from_enabled_ancestors() {
-        let tmp = crate::test_util::tempdir();
-        let work = tmp.path().join("work{work}");
-        let tax = work.join("tax{tax}");
-        let plain = tax.join("plain{misc}");
-        fs::create_dir_all(&plain).unwrap();
+    fn t(s: &str) -> TagName {
+        TagName::new(s).unwrap()
+    }
 
-        assert!(tags_for_contents_of(&plain).is_empty());
-        enable(&work).unwrap();
-        enable(&plain).unwrap();
-        let names: Vec<_> = tags_for_contents_of(&plain)
-            .iter()
-            .map(|t| t.to_string())
-            .collect();
-        assert_eq!(names, ["misc", "work"]); // tax はオフ
-        disable(&plain).unwrap();
-        disable(&plain).unwrap(); // 2回目もエラーにしない
-        assert!(!is_enabled(&plain));
+    #[test]
+    fn auto_tag_needs_exactly_one_tag() {
+        assert_eq!(auto_tag_of(Path::new("/x/仕事{wk}")), Some(t("wk")));
+        assert_eq!(auto_tag_of(Path::new("/x/仕事")), None);
+        assert_eq!(auto_tag_of(Path::new("/x/仕事{wk_tx}")), None);
+        // 旧形式のタグはタグとして認めない（Q9）
+        assert_eq!(auto_tag_of(Path::new("/x/work{work}")), None);
+        assert_eq!(
+            tags_for_contents_of(Path::new("/x/税金{tx}")),
+            vec![t("tx")]
+        );
+        assert!(tags_for_contents_of(Path::new("/x/plain")).is_empty());
+    }
+
+    #[test]
+    fn aliases_and_conflicts() {
+        let mut a = FolderAliases::default();
+        a.add_folder(Path::new("/a/仕事{wk}"));
+        a.add_folder(Path::new("/b/仕事{wk}")); // 同じ名前とタグの組は何個あってもよい
+        a.add_folder(Path::new("/c/税金{tx}"));
+        a.add_folder(Path::new("/d/両方{wk_tx}")); // タグが2つなら自動タグではない
+        assert_eq!(a.label(&t("wk")), Some("仕事"));
+        assert_eq!(a.tag_for("税金"), Some(t("tx")));
+        assert!(a.conflicts().is_empty());
+        a.add_folder(Path::new("/e/業務{wk}"));
+        assert_eq!(
+            a.conflicts(),
+            vec![(t("wk"), vec!["仕事".to_owned(), "業務".to_owned()])]
+        );
+        assert_eq!(a.label(&t("wk")), None);
+    }
+
+    #[test]
+    fn direct_files_only() {
+        let tmp = tempdir();
+        let r = tmp.path();
+        fs::create_dir_all(r.join("sub")).unwrap();
+        fs::write(r.join("a.txt"), "").unwrap();
+        fs::write(r.join(".dot"), "").unwrap();
+        fs::write(r.join("sub/b.txt"), "").unwrap();
+        assert_eq!(direct_files(r), [r.join("a.txt")]);
     }
 
     #[test]
     fn walk_skips_excluded_and_hidden() {
-        let tmp = crate::test_util::tempdir();
+        let tmp = tempdir();
         let r = tmp.path();
         for d in ["a/b", "a/.hidden", "a/repo/.git", "a/X.app"] {
             fs::create_dir_all(r.join(d)).unwrap();

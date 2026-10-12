@@ -38,8 +38,9 @@ pub enum Request {
         targets: Vec<PathBuf>,
         dest: PathBuf,
     },
-    /// フォルダ（複数可）の中の全ファイルに自動タグを付け直す（R-010）。
-    ApplyAutoTags { dirs: Vec<PathBuf> },
+    /// 自動タグのフォルダ（複数可）のタグを、直下のファイルに付ける（R-010・R-027）。
+    /// `recursive` ならサブフォルダの中のファイルにも付ける（UI の「サブフォルダへ継承」）。
+    ApplyAutoTags { dirs: Vec<PathBuf>, recursive: bool },
 }
 
 impl Request {
@@ -64,10 +65,17 @@ impl Request {
             Self::Move { targets, dest } => {
                 format!("移動 → {}（{} 件）", name(dest), targets.len())
             }
-            Self::ApplyAutoTags { dirs } => match dirs.as_slice() {
-                [dir] => format!("自動タグ適用 {}", name(dir)),
-                _ => format!("自動タグ適用（{} フォルダ）", dirs.len()),
-            },
+            Self::ApplyAutoTags { dirs, recursive } => {
+                let what = if *recursive {
+                    "サブフォルダへ継承"
+                } else {
+                    "自動タグ適用"
+                };
+                match dirs.as_slice() {
+                    [dir] => format!("{what} {}", name(dir)),
+                    _ => format!("{what}（{} フォルダ）", dirs.len()),
+                }
+            }
         }
     }
 }
@@ -104,6 +112,8 @@ pub enum SkipReason {
     DuplicateTarget,
     /// フォルダを自分の中へ移そうとしている。
     IntoItself,
+    /// 自動タグのフォルダ（タグが1つだけのフォルダ）ではない。
+    NotAutoTag,
 }
 
 impl fmt::Display for SkipReason {
@@ -116,6 +126,7 @@ impl fmt::Display for SkipReason {
             Self::Collision => write!(f, "同じ名前のファイルが既にあります"),
             Self::DuplicateTarget => write!(f, "他の項目と変更後の名前が重なります"),
             Self::IntoItself => write!(f, "フォルダを自分の中へは移せません"),
+            Self::NotAutoTag => write!(f, "タグが1つだけのフォルダ（名前{{tg}}）ではありません"),
         }
     }
 }
@@ -175,13 +186,9 @@ impl<'a> Planner<'a> {
                     self.move_item(&mut draft, t, dest);
                 }
             }
-            Request::ApplyAutoTags { dirs } => {
-                // 他の対象の中にあるフォルダは、外側の走査に含まれるので除く
-                for dir in dirs
-                    .iter()
-                    .filter(|d| !dirs.iter().any(|o| o != *d && d.starts_with(o)))
-                {
-                    self.apply_auto(&mut draft, dir);
+            Request::ApplyAutoTags { dirs, recursive } => {
+                for dir in dirs {
+                    self.apply_auto(&mut draft, dir, *recursive);
                 }
             }
         }
@@ -224,7 +231,8 @@ impl<'a> Planner<'a> {
             return draft.skip(path, dest, SkipReason::IntoItself);
         }
         let auto = autotag::tags_for_contents_of(dest);
-        // ファイルは移動と同時に自動タグを付ける。フォルダは名前を変えずに移し、中のファイルに付ける
+        // ファイルは移動と同時に自動タグを付ける。フォルダは名前を変えずに移す
+        // （中のファイルはサブフォルダの中になるので、自動では付けない。R-027）
         let new_name = match TaggedName::parse(&name, is_dir) {
             Some(parsed) if !is_dir && !auto.is_empty() => {
                 let mut tags = parsed.tags.clone();
@@ -234,30 +242,23 @@ impl<'a> Planner<'a> {
             _ => name.clone(),
         };
         let to = dest.join(&new_name);
-        draft.push(path, to.clone(), &name, &new_name);
-        if is_dir && !auto.is_empty() {
-            // 移動後のパスで中のファイルに自動タグを付ける。衝突は移動前の場所で調べる
-            for file in autotag::walk_files(path, &mut self.exclusions) {
-                let Ok(rel) = file.strip_prefix(path) else {
-                    continue;
-                };
-                self.add_auto_tags(draft, &file, Some(&to.join(rel)), &auto);
-            }
-        }
+        draft.push(path, to, &name, &new_name);
     }
 
-    fn apply_auto(&mut self, draft: &mut Draft, dir: &Path) {
+    fn apply_auto(&mut self, draft: &mut Draft, dir: &Path, recursive: bool) {
         if let Some(reason) = self.exclusions.check(dir) {
             return draft.skip(dir, dir, SkipReason::Excluded(reason));
         }
-        for file in autotag::walk_files(dir, &mut self.exclusions) {
-            let Some(parent) = file.parent() else {
-                continue;
-            };
-            let auto = autotag::tags_for_contents_of(parent);
-            if !auto.is_empty() {
-                self.add_auto_tags(draft, &file, None, &auto);
-            }
+        let Some(tag) = autotag::auto_tag_of(dir) else {
+            return draft.skip(dir, dir, SkipReason::NotAutoTag);
+        };
+        let files = if recursive {
+            autotag::walk_files(dir, &mut self.exclusions)
+        } else {
+            autotag::direct_files(dir)
+        };
+        for file in files {
+            self.add_auto_tags(draft, &file, None, std::slice::from_ref(&tag));
         }
     }
 
@@ -444,22 +445,22 @@ mod tests {
         let tmp = tempdir();
         let r = tmp.path();
         fs::write(r.join("a.pdf"), "").unwrap();
-        fs::write(r.join("b{inv}.pdf"), "").unwrap();
+        fs::write(r.join("b{iv}.pdf"), "").unwrap();
         fs::create_dir(r.join("dir")).unwrap();
-        let targets = vec![r.join("a.pdf"), r.join("b{inv}.pdf"), r.join("dir")];
+        let targets = vec![r.join("a.pdf"), r.join("b{iv}.pdf"), r.join("dir")];
 
         let p = plan(
             r,
             Request::AddTags {
                 targets: targets.clone(),
-                tags: vec![t("inv")],
+                tags: vec![t("iv")],
             },
         );
         assert_eq!(
             names(&p),
             [
-                ("a.pdf".into(), "a{inv}.pdf".into()),
-                ("dir".into(), "dir{inv}".into())
+                ("a.pdf".into(), "a{iv}.pdf".into()),
+                ("dir".into(), "dir{iv}".into())
             ]
         );
         assert_eq!(p.unchanged, 1);
@@ -468,10 +469,10 @@ mod tests {
             r,
             Request::RemoveTags {
                 targets,
-                tags: vec![t("inv")],
+                tags: vec![t("iv")],
             },
         );
-        assert_eq!(names(&p), [("b{inv}.pdf".into(), "b.pdf".into())]);
+        assert_eq!(names(&p), [("b{iv}.pdf".into(), "b.pdf".into())]);
     }
 
     #[test]
@@ -479,7 +480,7 @@ mod tests {
         let tmp = tempdir();
         let r = tmp.path();
         fs::write(r.join("a.pdf"), "").unwrap();
-        fs::write(r.join("a{inv}.pdf"), "").unwrap();
+        fs::write(r.join("a{iv}.pdf"), "").unwrap();
         fs::write(r.join(".env"), "").unwrap();
         fs::create_dir_all(r.join("repo/.git")).unwrap();
         fs::write(r.join("repo/x.txt"), "").unwrap();
@@ -492,7 +493,7 @@ mod tests {
                     r.join("repo/x.txt"),
                     r.join("nope.txt"),
                 ],
-                tags: vec![t("inv")],
+                tags: vec![t("iv")],
             },
         );
         let skips: Vec<_> = p.items.iter().map(|i| i.skip.clone()).collect();
@@ -512,13 +513,13 @@ mod tests {
     fn duplicate_targets() {
         let tmp = tempdir();
         let r = tmp.path();
-        fs::write(r.join("a{x}.pdf"), "").unwrap();
-        fs::write(r.join("a{y}.pdf"), "").unwrap();
+        fs::write(r.join("a{xa}.pdf"), "").unwrap();
+        fs::write(r.join("a{ya}.pdf"), "").unwrap();
         let p = plan(
             r,
             Request::RemoveTags {
-                targets: vec![r.join("a{x}.pdf"), r.join("a{y}.pdf")],
-                tags: vec![t("x"), t("y")],
+                targets: vec![r.join("a{xa}.pdf"), r.join("a{ya}.pdf")],
+                tags: vec![t("xa"), t("ya")],
             },
         );
         assert_eq!(p.ready_count(), 1);
@@ -529,19 +530,19 @@ mod tests {
     fn rename_keeps_tags() {
         let tmp = tempdir();
         let r = tmp.path();
-        fs::write(r.join("old{inv}.pdf"), "").unwrap();
+        fs::write(r.join("old{iv}.pdf"), "").unwrap();
         let p = plan(
             r,
             Request::Rename {
-                target: r.join("old{inv}.pdf"),
+                target: r.join("old{iv}.pdf"),
                 base: "new".into(),
             },
         );
-        assert_eq!(names(&p), [("old{inv}.pdf".into(), "new{inv}.pdf".into())]);
+        assert_eq!(names(&p), [("old{iv}.pdf".into(), "new{iv}.pdf".into())]);
         let p = plan(
             r,
             Request::Rename {
-                target: r.join("old{inv}.pdf"),
+                target: r.join("old{iv}.pdf"),
                 base: "a:b".into(),
             },
         );
@@ -552,13 +553,12 @@ mod tests {
     fn move_applies_auto_tags() {
         let tmp = tempdir();
         let r = tmp.path();
-        let work = r.join("work{work}");
-        fs::create_dir_all(work.join("tax{tax}")).unwrap();
+        // 「税金{tx}」は自動タグのフォルダ。親の「仕事{wk}」のタグは継承しない（R-027）
+        let dest = r.join("仕事{wk}/税金{tx}");
+        fs::create_dir_all(&dest).unwrap();
         fs::create_dir_all(r.join("src/sub")).unwrap();
         fs::write(r.join("src/a.pdf"), "").unwrap();
         fs::write(r.join("src/sub/b.pdf"), "").unwrap();
-        crate::autotag::enable(&work).unwrap();
-        let dest = work.join("tax{tax}");
 
         let p = plan(
             r,
@@ -568,12 +568,12 @@ mod tests {
             },
         );
         let items: Vec<_> = p.ready().map(|i| (i.from.clone(), i.to.clone())).collect();
+        // フォルダの中のファイル（sub/b.pdf）には自動では付けない
         assert_eq!(
             items,
             [
-                (r.join("src/a.pdf"), dest.join("a{work}.pdf")),
-                (r.join("src/sub"), dest.join("sub")),
-                (dest.join("sub/b.pdf"), dest.join("sub/b{work}.pdf")),
+                (r.join("src/a.pdf"), dest.join("a{tx}.pdf")),
+                (r.join("src/sub"), dest.join("sub"))
             ]
         );
     }
@@ -594,31 +594,49 @@ mod tests {
     }
 
     #[test]
-    fn apply_auto_tags_to_tree() {
+    fn apply_auto_tags_direct_and_recursive() {
         let tmp = tempdir();
         let r = tmp.path();
-        let pj = r.join("pj{pj-a}");
-        fs::create_dir_all(pj.join("docs{doc}")).unwrap();
+        let pj = r.join("案件{pa}");
+        fs::create_dir_all(pj.join("資料")).unwrap();
         fs::write(pj.join("x.txt"), "").unwrap();
-        fs::write(pj.join("docs{doc}/y{pj-a}.txt"), "").unwrap();
-        fs::write(pj.join("docs{doc}/z.txt"), "").unwrap();
-        crate::autotag::enable(&pj).unwrap();
-        crate::autotag::enable(&pj.join("docs{doc}")).unwrap();
-        // 内側のフォルダを重ねて指定しても二重にならない
+        fs::write(pj.join("資料/y{pa}.txt"), "").unwrap();
+        fs::write(pj.join("資料/z.txt"), "").unwrap();
+        // 直下のファイルだけ
         let p = plan(
             r,
             Request::ApplyAutoTags {
-                dirs: vec![pj.clone(), pj.join("docs{doc}")],
+                dirs: vec![pj.clone()],
+                recursive: false,
+            },
+        );
+        assert_eq!(names(&p), [("x.txt".into(), "x{pa}.txt".into())]);
+        // サブフォルダへ継承: サブフォルダの中にも付ける（既に付いている物は変更不要）
+        let p = plan(
+            r,
+            Request::ApplyAutoTags {
+                dirs: vec![pj.clone()],
+                recursive: true,
             },
         );
         assert_eq!(
             names(&p),
             [
-                ("y{pj-a}.txt".into(), "y{doc_pj-a}.txt".into()),
-                ("z.txt".into(), "z{doc_pj-a}.txt".into()),
-                ("x.txt".into(), "x{pj-a}.txt".into()),
+                ("x.txt".into(), "x{pa}.txt".into()),
+                ("z.txt".into(), "z{pa}.txt".into())
             ]
         );
+        assert_eq!(p.unchanged, 1);
+        // タグが1つでないフォルダは対象外
+        fs::create_dir(r.join("普通")).unwrap();
+        let p = plan(
+            r,
+            Request::ApplyAutoTags {
+                dirs: vec![r.join("普通")],
+                recursive: false,
+            },
+        );
+        assert_eq!(p.items[0].skip, Some(SkipReason::NotAutoTag));
     }
 
     #[test]
@@ -636,7 +654,7 @@ mod tests {
         let vocab = Vocabulary::default();
         let p = Planner::new(&config, &vocab, &r.join("data")).plan(&Request::AddTags {
             targets: vec![r.join("a.pdf")],
-            tags: vec![t("inv")],
+            tags: vec![t("iv")],
         });
         assert!(p.items[0].is_ready());
         assert!(matches!(

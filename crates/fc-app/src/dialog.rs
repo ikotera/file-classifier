@@ -40,7 +40,7 @@ impl Workspace {
                         .child(input.clone()),
                 )
                 .child(div().text_xs().text_color(theme.fg_muted).child(
-                    "英小文字で始まり、英小文字・数字・- のみ（5文字以下を推奨）。語彙の別名も使えます",
+                    "英小文字で始まる2文字（英小文字・数字）。日付は y26・r08 のように3文字。語彙の別名や、自動タグのフォルダ名も使えます",
                 ))
                 .child({
                     let input = input.clone();

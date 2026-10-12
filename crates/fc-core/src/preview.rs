@@ -113,7 +113,7 @@ mod tests {
         fs::write(r.join("big.jpg"), vec![0u8; 2_000_001]).unwrap();
         fs::write(r.join("memo"), "こんにちは\n").unwrap();
         fs::write(r.join("bin.dat"), [1u8, 0, 2]).unwrap();
-        fs::write(r.join("doc.pdf"), "%PDF-1.4\n\0binary").unwrap();
+        fs::write(r.join("dc.pdf"), "%PDF-1.4\n\0binary").unwrap();
         assert_eq!(classify(&r.join("a.png")).unwrap(), PreviewKind::Image);
         assert_eq!(
             classify(&r.join("big.jpg")).unwrap(),
@@ -130,10 +130,7 @@ mod tests {
             classify(&r.join("bin.dat")).unwrap(),
             PreviewKind::Thumbnail
         );
-        assert_eq!(
-            classify(&r.join("doc.pdf")).unwrap(),
-            PreviewKind::Thumbnail
-        );
+        assert_eq!(classify(&r.join("dc.pdf")).unwrap(), PreviewKind::Thumbnail);
         assert!(classify(&r.join("nope")).is_err());
     }
 
