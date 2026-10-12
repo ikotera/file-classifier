@@ -71,7 +71,7 @@ actions!(
 macro_rules! builtin_keys {
     ($($key:literal => $action:expr),* $(,)?) => {
         /// 組み込みの操作に割り当て済みで、登録ショートカットには使えないキー。
-        /// Space は Quick Look ペインの切り替えに使う（入力欄で空白や変換を妨げないよう、キー割り当てではなく
+        /// Space は名前の変更に使う（R-061。入力欄で空白や変換を妨げないよう、キー割り当てではなく
         /// `on_key_down` で受け取る）。
         pub const BUILTIN_KEYS: &[&str] = &[$($key),*, "cmd-q", "space"];
 
@@ -109,7 +109,8 @@ builtin_keys! {
     "cmd-2" => ViewIcons,
     "cmd-shift-." => ToggleHidden,
     "cmd-," => OpenSettings,
-    // Enter は確認画面では「実行」、それ以外では名前変更（Finder と同じ）
+    "cmd-t" => TogglePreview,
+    // Enter は確認画面では「実行」、それ以外では名前変更（Finder と同じ。名前変更は Space でも始める。R-061）
     "enter" => Confirm,
     "escape" => Dismiss,
 }
@@ -139,12 +140,8 @@ pub(crate) enum Dialog {
     Preview(Plan),
     /// タグの登録（名前の入力）。
     AddTag(Entity<TextInput>),
-    /// 名前の変更（R-005）。`suffix` はタグブロックと拡張子で、編集させない。
-    Rename {
-        input: Entity<TextInput>,
-        target: PathBuf,
-        suffix: String,
-    },
+    /// 名前の変更（R-005・R-062〜R-064。ブロック編集）。
+    Rename(Box<crate::rename_editor::RenameEditor>),
     /// 設定画面（R-026）。`fonts` はシステムに入っているフォントファミリー。
     Settings { fonts: Vec<SharedString> },
 }
@@ -227,6 +224,9 @@ pub(crate) struct Drag {
     /// ドラッグ開始時のマウス位置と幅。
     start_x: f32,
     start_w: f32,
+    /// 縦方向も使うドラッグ（名前の変更画面の移動）の、開始時のマウス位置と位置。
+    start_y: f32,
+    start_v: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +237,8 @@ pub(crate) enum DragTarget {
     Preview,
     /// アイコン表示のアイコンの大きさ（R-058）。`start_w` は大きさ（rem）。
     IconSize,
+    /// 名前の変更画面の位置（R-062）。
+    Dialog,
 }
 
 /// 名前の列の最低限の幅（狭いときはタグの列が先に縮む）。
@@ -771,14 +773,19 @@ impl Workspace {
     }
 
     /// 要求を計画し（バックグラウンド）、確認画面を出すか、確認なしの設定ならそのまま実行する。
-    fn request(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn request(
+        &mut self,
+        request: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
         self.busy = true;
         self.set_message("確認中…", false, cx);
         // 名前変更は入力画面で確認済みなので、問題が無ければ確認画面を重ねない
-        let confirmed = matches!(request, Request::Rename { .. });
+        let confirmed = matches!(request, Request::Rename { .. } | Request::RenameMany { .. });
         // 継承でサブフォルダが自動タグのフォルダになっても、その中のファイルへの付与は提案しない（R-043）
         self.chain_after = !matches!(request, Request::ApplyAutoTags { .. });
         let (config, vocab, data_dir) = (
@@ -1225,74 +1232,6 @@ impl Workspace {
 
     // ---- 名前変更（R-005）とゴミ箱 ----
 
-    /// 選択中の1項目の名前変更を始める。タグと拡張子を除いた元の名前だけを編集させる。
-    pub(crate) fn start_rename(
-        &mut self,
-        _: &StartRename,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let selection = self.tree.selection();
-        let [entry] = selection.as_slice() else {
-            return self.set_message("名前を変更する項目を1つだけ選択してください", true, cx);
-        };
-        let Some(parsed) = fc_core::TaggedName::parse(&entry.name, entry.is_dir()) else {
-            return self.set_message("この項目の名前は変更できません（隠し項目等）", true, cx);
-        };
-        let base = parsed.base.to_owned();
-        let suffix = entry.name[parsed.base.len()..].to_owned();
-        let target = entry.path.clone();
-        let theme = Theme::for_appearance(window.appearance());
-        let input = cx.new(|cx| {
-            let mut input = TextInput::new("名前", cx);
-            input.colors = (
-                theme.fg,
-                theme.fg_muted,
-                theme.selection,
-                theme.selection.opacity(0.35),
-            );
-            input.set_content(&base, 0..base.len(), cx);
-            input
-        });
-        cx.subscribe_in(
-            &input,
-            window,
-            |this, input, event: &TextInputEvent, window, cx| match event {
-                TextInputEvent::Submit => {
-                    let base = input.read(cx).content().to_owned();
-                    this.submit_rename(base, window, cx);
-                }
-                TextInputEvent::Cancel => this.close_dialog(window, cx),
-                TextInputEvent::Changed => {}
-            },
-        )
-        .detach();
-        window.focus(&input.read(cx).focus_handle(cx));
-        self.dialog = Some(Dialog::Rename {
-            input,
-            target,
-            suffix,
-        });
-        cx.notify();
-    }
-
-    pub(crate) fn submit_rename(
-        &mut self,
-        base: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(Dialog::Rename { target, .. }) = &self.dialog else {
-            return;
-        };
-        let target = target.clone();
-        if base.trim().is_empty() {
-            return self.set_message("名前を入力してください", true, cx);
-        }
-        self.close_dialog(window, cx);
-        self.request(Request::Rename { target, base }, window, cx);
-    }
-
     /// 選択中の項目をゴミ箱へ移す。確認はせず、⌘Z で戻せるようにジャーナルに記録する。
     pub(crate) fn trash(&mut self, _: &Trash, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.selected_paths();
@@ -1362,7 +1301,7 @@ impl Workspace {
             self.remove_tags(vec![tag], window, cx);
         } else if pressed.key == "space" && pressed.modifiers == gpui::Modifiers::none() {
             cx.stop_propagation();
-            self.toggle_preview(&TogglePreview, window, cx);
+            self.start_rename(&StartRename, window, cx);
         }
     }
 
@@ -1616,7 +1555,7 @@ impl Workspace {
                     "rename",
                     "icons/rename.svg",
                     "名前を変更",
-                    Some("↩"),
+                    Some("Space"),
                     has_selection,
                     false,
                 )
@@ -1690,7 +1629,7 @@ impl Workspace {
                     "preview",
                     "icons/preview.svg",
                     "プレビューを表示／隠す",
-                    Some("Space"),
+                    Some("⌘T"),
                     true,
                     self.show_preview,
                 )
@@ -2009,6 +1948,8 @@ impl Workspace {
                         target: DragTarget::Column(col, sign),
                         start_x: f32::from(e.position.x),
                         start_w: this.column_width(col),
+                        start_y: 0.0,
+                        start_v: 0.0,
                     });
                 }),
             )
@@ -2043,6 +1984,8 @@ impl Workspace {
                             target,
                             start_x: f32::from(e.position.x),
                             start_w,
+                            start_y: 0.0,
+                            start_v: 0.0,
                         });
                     }),
                 ),
@@ -2060,7 +2003,12 @@ impl Workspace {
     }
 
     /// 列や枠の境界のドラッグ中のマウス移動。
-    fn on_drag_move(&mut self, e: &gpui::MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_drag_move(
+        &mut self,
+        e: &gpui::MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(drag) = self.drag else {
             return;
         };
@@ -2084,6 +2032,12 @@ impl Workspace {
                 let (min, max) = crate::ui_state::PREVIEW_WIDTH_RANGE;
                 self.ui.preview_width = (drag.start_w - dx).clamp(min, max);
             }
+            DragTarget::Dialog => {
+                let dy = f32::from(e.position.y) - drag.start_y;
+                let offset = (drag.start_w + dx, drag.start_v + dy);
+                self.move_rename_dialog(offset, cx);
+                return;
+            }
             DragTarget::IconSize => {
                 let (min, max) = crate::icon_view::ICON_SIZE_RANGE;
                 self.ui.icon_size = (drag.start_w + dx * Self::icon_size_per_px()).clamp(min, max);
@@ -2092,7 +2046,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn end_drag(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn end_drag(&mut self, cx: &mut Context<Self>) {
         if self.drag.take().is_some() {
             self.save_ui();
             cx.notify();
@@ -2105,6 +2059,23 @@ impl Workspace {
             target: DragTarget::IconSize,
             start_x: x,
             start_w: self.icon_size(),
+            start_y: 0.0,
+            start_v: 0.0,
+        });
+    }
+
+    /// 名前の変更画面の移動を始める（R-062）。
+    pub(crate) fn start_dialog_drag(&mut self, x: f32, y: f32) {
+        let (ox, oy) = match &self.dialog {
+            Some(Dialog::Rename(e)) => e.offset,
+            _ => return,
+        };
+        self.drag = Some(Drag {
+            target: DragTarget::Dialog,
+            start_x: x,
+            start_w: ox,
+            start_y: y,
+            start_v: oy,
         });
     }
 

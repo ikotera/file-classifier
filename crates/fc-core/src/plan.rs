@@ -33,6 +33,8 @@ pub enum Request {
     },
     /// タグと拡張子を除いた元の名前を変える（R-005）。
     Rename { target: PathBuf, base: String },
+    /// 複数の項目の名前（タグと拡張子を除いた部分）をそれぞれ変える（R-062〜R-064 のブロック編集）。
+    RenameMany { items: Vec<(PathBuf, String)> },
     /// フォルダへ移動する（R-002）。移動先で自動タグがオンなら、そのタグも付ける（R-010）。
     Move {
         targets: Vec<PathBuf>,
@@ -64,6 +66,10 @@ impl Request {
                 format!("タグ削除 [{}]（{} 件）", tags(t), targets.len())
             }
             Self::Rename { target, base } => format!("名前変更 {} → {base}", name(target)),
+            Self::RenameMany { items } => match items.as_slice() {
+                [(target, base)] => format!("名前変更 {} → {base}", name(target)),
+                _ => format!("名前変更（{} 件）", items.len()),
+            },
             Self::Move { targets, dest } => {
                 format!("移動 → {}（{} 件）", name(dest), targets.len())
             }
@@ -179,6 +185,11 @@ impl<'a> Planner<'a> {
                 }
             }
             Request::Rename { target, base } => self.rename_base(&mut draft, target, base),
+            Request::RenameMany { items } => {
+                for (target, base) in items {
+                    self.rename_base(&mut draft, target, base);
+                }
+            }
             Request::Move { targets, dest } => {
                 for t in targets {
                     self.move_item(&mut draft, t, dest);
@@ -632,6 +643,30 @@ mod tests {
             },
         );
         assert_eq!(p.items[0].skip, Some(SkipReason::NotAutoTag));
+    }
+
+    #[test]
+    fn rename_many_keeps_tags_and_ext() {
+        let tmp = tempdir();
+        let r = tmp.path();
+        fs::write(r.join("報告書1{iv}.pdf"), "").unwrap();
+        fs::create_dir(r.join("資料{pa}")).unwrap();
+        let p = plan(
+            r,
+            Request::RenameMany {
+                items: vec![
+                    (r.join("報告書1{iv}.pdf"), "レポート1".into()),
+                    (r.join("資料{pa}"), "書類".into()),
+                ],
+            },
+        );
+        assert_eq!(
+            names(&p),
+            [
+                ("報告書1{iv}.pdf".into(), "レポート1{iv}.pdf".into()),
+                ("資料{pa}".into(), "書類{pa}".into())
+            ]
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod file_icons;
 mod icon_view;
 mod index_view;
 mod preview_pane;
+mod rename_editor;
 mod sidebar;
 mod text_input;
 mod theme;

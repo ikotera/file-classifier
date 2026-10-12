@@ -321,9 +321,9 @@ impl Workspace {
         ));
         v.push(MenuEntry::Separator);
         v.push(MenuEntry::run(
-            "名前を変更",
-            "↩",
-            count == 1,
+            format!("名前を変更{n}"),
+            "Space",
+            any,
             |this, w, cx| this.start_rename(&StartRename, w, cx),
         ));
         v.push(MenuEntry::Separator);

@@ -1,0 +1,681 @@
+//! 名前の変更画面（R-005・R-062〜R-064）。
+//!
+//! - 上段: 元の名前。中段: 名前をブロックに分けた入力欄（前後に空の欄）。下段: 変更後の名前のプレビュー。
+//! - ブロックは編集でき、左端のつまみをドラッグして並べ替える。括弧の有無と種類はブロックごと、
+//!   区切り記号（空白・アンダーバー）は名前全体で切り替える。
+//! - 複数の項目を選んでいるときは、同じ位置のブロックの違う部分をワイルドカード（＊）で表す
+//!   （`fc_core::blocks`）。
+//! - 「置き換え」でプレビューの名前を新しいブロックに分け直し、続けて編集できる。「書き換え」（Enter）で実行。
+//! - 画面は題名の部分をドラッグして動かせる。タグと拡張子は変えない。
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use fc_core::blocks::{self, Block, Bracket, BracketChoice, Column, Edit, Separator};
+use gpui::{
+    AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, anchored, deferred, div, prelude::FluentBuilder, px,
+};
+
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::theme::Theme;
+use crate::workspace::{StartRename, Workspace};
+
+/// 名前の変更画面の状態。
+pub(crate) struct RenameEditor {
+    targets: Vec<Target>,
+    /// 編集中の名前（「置き換え」のたびに更新する）。最後に元の項目をこの名前へ変える。
+    current: Vec<String>,
+    names: Vec<Vec<Block>>,
+    cols: Vec<Column>,
+    boxes: Vec<BlockBox>,
+    sep: Separator,
+    /// 画面を動かした量（中央からのずれ。ピクセル）。
+    pub offset: (f32, f32),
+    /// 括弧の選択肢を開いているブロック。
+    bracket_menu: Option<usize>,
+}
+
+struct Target {
+    path: PathBuf,
+    /// 元の名前全体（表示用）。
+    original: String,
+    /// タグのブロックと拡張子（変えない部分）。
+    suffix: String,
+}
+
+struct BlockBox {
+    input: Entity<TextInput>,
+    /// 元の列（前後に足した欄なら `None`）。
+    source: Option<usize>,
+    bracket: BracketChoice,
+}
+
+/// ドラッグ中のブロック（並べ替え用）。
+#[derive(Clone)]
+pub(crate) struct BlockDrag {
+    ix: usize,
+    label: SharedString,
+}
+
+impl Render for BlockDrag {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::for_appearance(window.appearance());
+        div()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .border_1()
+            .border_color(theme.selection)
+            .bg(theme.popover_bg)
+            .shadow_md()
+            .text_sm()
+            .text_color(theme.fg)
+            .child(self.label.clone())
+    }
+}
+
+impl RenameEditor {
+    /// 変更後の名前（タグと拡張子を除いた部分）。
+    fn results(&self, cx: &gpui::App) -> Vec<String> {
+        let edits: Vec<Edit> = self
+            .boxes
+            .iter()
+            .map(|b| Edit {
+                source: b.source,
+                pattern: b.input.read(cx).content().to_owned(),
+                bracket: b.bracket,
+            })
+            .collect();
+        blocks::apply(&self.names, &self.cols, &edits, self.sep)
+    }
+
+    /// 変更後の名前の問題（項目ごと）。空の名前と、同じフォルダで重なる名前。
+    fn problems(&self, results: &[String]) -> Vec<Option<&'static str>> {
+        let mut seen = HashSet::new();
+        let mut dup = HashSet::new();
+        for (t, r) in self.targets.iter().zip(results) {
+            let key = (
+                t.path.parent().map(PathBuf::from),
+                format!("{r}{}", t.suffix).to_lowercase(),
+            );
+            if !seen.insert(key.clone()) {
+                dup.insert(key);
+            }
+        }
+        self.targets
+            .iter()
+            .zip(results)
+            .map(|(t, r)| {
+                let key = (
+                    t.path.parent().map(PathBuf::from),
+                    format!("{r}{}", t.suffix).to_lowercase(),
+                );
+                if r.trim().is_empty() {
+                    Some("名前が空になります")
+                } else if dup.contains(&key) {
+                    Some("同じ名前が重なります")
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+impl Workspace {
+    /// 選択中の項目（複数可）の名前の変更を始める。
+    pub(crate) fn start_rename(
+        &mut self,
+        _: &StartRename,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let selection = self.tree.selection();
+        if selection.is_empty() {
+            return self.set_message("名前を変更する項目を選択してください", true, cx);
+        }
+        let mut targets = Vec::new();
+        let mut current = Vec::new();
+        for entry in &selection {
+            let Some(parsed) = fc_core::TaggedName::parse(&entry.name, entry.is_dir()) else {
+                return self.set_message(
+                    format!("{} の名前は変更できません（隠し項目等）", entry.name),
+                    true,
+                    cx,
+                );
+            };
+            current.push(parsed.base.to_owned());
+            targets.push(Target {
+                path: entry.path.clone(),
+                original: entry.name.clone(),
+                suffix: entry.name[parsed.base.len()..].to_owned(),
+            });
+        }
+        let sep = Separator::guess(current.iter().map(String::as_str));
+        let mut editor = RenameEditor {
+            targets,
+            current,
+            names: Vec::new(),
+            cols: Vec::new(),
+            boxes: Vec::new(),
+            sep,
+            offset: (0.0, 0.0),
+            bracket_menu: None,
+        };
+        self.rebuild_blocks(&mut editor, window, cx);
+        self.dialog = Some(crate::workspace::Dialog::Rename(Box::new(editor)));
+        cx.notify();
+    }
+
+    /// 編集中の名前をブロックに分け直し、入力欄を作り直す（前後に空の欄を足す）。
+    fn rebuild_blocks(
+        &mut self,
+        editor: &mut RenameEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        editor.names = editor.current.iter().map(|n| blocks::split(n)).collect();
+        editor.cols = blocks::columns(&editor.names);
+        editor.bracket_menu = None;
+        let mut boxes = vec![self.new_block_box(None, "", BracketChoice::Set(None), window, cx)];
+        for (i, c) in editor.cols.clone().iter().enumerate() {
+            boxes.push(self.new_block_box(Some(i), &c.pattern(), c.bracket, window, cx));
+        }
+        boxes.push(self.new_block_box(None, "", BracketChoice::Set(None), window, cx));
+        // 最初のブロックに入力を移す
+        if let Some(first) = boxes.get(1).or(boxes.first()) {
+            window.focus(&first.input.read(cx).focus_handle(cx));
+        }
+        editor.boxes = boxes;
+    }
+
+    fn new_block_box(
+        &mut self,
+        source: Option<usize>,
+        text: &str,
+        bracket: BracketChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockBox {
+        let theme = Theme::for_appearance(window.appearance());
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(if source.is_some() { "" } else { "＋" }, cx);
+            input.colors = (
+                theme.fg,
+                theme.fg_muted,
+                theme.selection,
+                theme.selection.opacity(0.35),
+            );
+            input.set_content(text, text.len()..text.len(), cx);
+            input
+        });
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed => cx.notify(),
+                TextInputEvent::Submit => this.commit_rename(window, cx),
+                TextInputEvent::Cancel => this.close_dialog(window, cx),
+            },
+        )
+        .detach();
+        BlockBox {
+            input,
+            source,
+            bracket,
+        }
+    }
+
+    fn rename_editor_mut(&mut self) -> Option<&mut RenameEditor> {
+        match &mut self.dialog {
+            Some(crate::workspace::Dialog::Rename(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// 「置き換え」: プレビューの名前を新しいブロックに分け直す。
+    fn replace_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(crate::workspace::Dialog::Rename(mut editor)) = self.dialog.take() else {
+            return;
+        };
+        editor.current = editor.results(cx);
+        self.rebuild_blocks(&mut editor, window, cx);
+        self.dialog = Some(crate::workspace::Dialog::Rename(editor));
+        cx.notify();
+    }
+
+    /// 「書き換え」: 元の項目の名前を、プレビューの名前に変える。
+    pub(crate) fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(crate::workspace::Dialog::Rename(editor)) = &self.dialog else {
+            return;
+        };
+        let results = editor.results(cx);
+        if editor.problems(&results).iter().any(Option::is_some) {
+            return self.set_message(
+                "名前に問題があります（プレビューの赤字を確認してください）",
+                true,
+                cx,
+            );
+        }
+        let items: Vec<(PathBuf, String)> = editor
+            .targets
+            .iter()
+            .map(|t| t.path.clone())
+            .zip(results)
+            .collect();
+        self.close_dialog(window, cx);
+        self.request(fc_core::plan::Request::RenameMany { items }, window, cx);
+    }
+
+    fn move_block(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if let Some(editor) = self.rename_editor_mut()
+            && from < editor.boxes.len()
+            && to < editor.boxes.len()
+            && from != to
+        {
+            let b = editor.boxes.remove(from);
+            editor.boxes.insert(to, b);
+            editor.bracket_menu = None;
+            cx.notify();
+        }
+    }
+
+    /// 画面の題名をドラッグして動かす。
+    pub(crate) fn move_rename_dialog(&mut self, offset: (f32, f32), cx: &mut Context<Self>) {
+        if let Some(editor) = self.rename_editor_mut() {
+            editor.offset = offset;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn render_rename_editor(
+        &self,
+        editor: &RenameEditor,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = *theme;
+        let results = editor.results(cx);
+        let problems = editor.problems(&results);
+        let can_commit = problems.iter().all(Option::is_none);
+        let many = editor.targets.len() > 1;
+        let section = |label: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.fg_muted)
+                .child(label)
+        };
+        let list_box = || {
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.bg)
+                .text_sm()
+                .max_h(px(120.0))
+                .overflow_hidden()
+        };
+
+        // 題名（ドラッグで画面を動かす）
+        let title = div()
+            .id("rename-title")
+            .flex()
+            .items_center()
+            .justify_between()
+            .pb_1()
+            .cursor_grab()
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(if many {
+                        format!("名前の変更（{} 項目）", editor.targets.len())
+                    } else {
+                        "名前の変更".to_owned()
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child("ここをドラッグして動かせます"),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.start_dialog_drag(f32::from(e.position.x), f32::from(e.position.y));
+                }),
+            );
+
+        // 上段: 元の名前
+        let mut originals = list_box().id("rename-originals").overflow_y_scroll();
+        for t in &editor.targets {
+            originals = originals.child(div().truncate().child(t.original.clone()));
+        }
+
+        // 中段: ブロック
+        let mut row = div().flex().flex_wrap().items_center().gap_1p5();
+        for (ix, b) in editor.boxes.iter().enumerate() {
+            let text = b.input.read(cx).content().to_owned();
+            let width = text_width(&text).clamp(48.0, 280.0);
+            let added = b.source.is_none();
+            let label: SharedString = if text.is_empty() {
+                "（空）".into()
+            } else {
+                text.clone().into()
+            };
+            let bracket_label = match b.bracket {
+                BracketChoice::Keep => "そのまま".to_owned(),
+                BracketChoice::Set(None) => "括弧なし".to_owned(),
+                BracketChoice::Set(Some(br)) => br.label(),
+            };
+            let menu_open = editor.bracket_menu == Some(ix);
+            let mixed = b
+                .source
+                .and_then(|c| editor.cols.get(c))
+                .is_some_and(|c| c.bracket == BracketChoice::Keep);
+            let mut cell = div()
+                .id(("block", ix))
+                .relative()
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(30.0))
+                .pl_1()
+                .pr_1()
+                .rounded_full()
+                .border_1()
+                .border_color(if added {
+                    theme.border.opacity(0.6)
+                } else {
+                    theme.border
+                })
+                .bg(if added { theme.sidebar_bg } else { theme.bg })
+                .drag_over::<BlockDrag>(move |s, _, _, _| {
+                    s.border_color(theme.selection).bg(theme.hover)
+                })
+                .on_drop(
+                    cx.listener(move |this, d: &BlockDrag, _, cx| this.move_block(d.ix, ix, cx)),
+                )
+                // 並べ替えのつまみ
+                .child(
+                    div()
+                        .id(("grip", ix))
+                        .px_1()
+                        .text_xs()
+                        .text_color(theme.fg_muted)
+                        .cursor_grab()
+                        .child("⋮⋮")
+                        .on_drag(BlockDrag { ix, label }, |d, _, _, cx| cx.new(|_| d.clone()))
+                        .tooltip(crate::chrome::Tooltip::text("ドラッグして並べ替え", None)),
+                )
+                .child(div().w(px(width)).text_sm().child(b.input.clone()))
+                .child(
+                    div()
+                        .id(("bracket", ix))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .text_xs()
+                        .cursor_pointer()
+                        .bg(if menu_open {
+                            theme.button_active
+                        } else {
+                            theme.sidebar_bg
+                        })
+                        .text_color(theme.fg_muted)
+                        .hover(|s| s.bg(theme.button_active))
+                        .child(bracket_label)
+                        .tooltip(crate::chrome::Tooltip::text("括弧の有無と種類", None))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(e) = this.rename_editor_mut() {
+                                e.bracket_menu = if e.bracket_menu == Some(ix) {
+                                    None
+                                } else {
+                                    Some(ix)
+                                };
+                                cx.notify();
+                            }
+                        })),
+                );
+            if menu_open {
+                cell = cell.child(
+                    div().absolute().top_full().right_0().child(
+                        deferred(
+                            anchored()
+                                .snap_to_window()
+                                .child(self.bracket_menu(ix, mixed, b.bracket, &theme, cx)),
+                        )
+                        .with_priority(3),
+                    ),
+                );
+            }
+            row = row.child(cell);
+        }
+
+        // 区切り記号
+        let sep_button = |id: &'static str, label: &'static str, sep: Separator| {
+            let on = editor.sep == sep;
+            div()
+                .id(id)
+                .px_3()
+                .py_0p5()
+                .rounded_full()
+                .text_xs()
+                .cursor_pointer()
+                .when(on, |d| d.bg(theme.selection).text_color(theme.selection_fg))
+                .when(!on, |d| {
+                    d.text_color(theme.fg_muted).hover(|s| s.bg(theme.hover))
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(e) = this.rename_editor_mut() {
+                        e.sep = sep;
+                        cx.notify();
+                    }
+                }))
+        };
+        let blocks_header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(section(if many {
+                "置き換え（同じ位置のブロックの違う部分は ＊）"
+            } else {
+                "置き換え"
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().text_xs().text_color(theme.fg_muted).child("区切り"))
+                    .child(
+                        div()
+                            .flex()
+                            .p(px(2.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .child(sep_button("sep-space", "スペース", Separator::Space))
+                            .child(sep_button(
+                                "sep-under",
+                                "アンダーバー",
+                                Separator::Underscore,
+                            )),
+                    ),
+            );
+
+        // 下段: プレビュー
+        let mut preview = list_box().id("rename-preview").overflow_y_scroll();
+        for ((t, r), problem) in editor.targets.iter().zip(&results).zip(&problems) {
+            preview = preview.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().truncate().child(format!("{r}{}", t.suffix)))
+                    .when_some(*problem, |d, p| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(gpui::red())
+                                .child(p),
+                        )
+                    }),
+            );
+        }
+
+        let button = |id: &'static str, label: &'static str, primary: bool, enabled: bool| {
+            div()
+                .id(id)
+                .px_4()
+                .py_1()
+                .rounded_full()
+                .text_sm()
+                .when(primary && enabled, |d| {
+                    d.bg(theme.selection).text_color(theme.selection_fg)
+                })
+                .when(!primary, |d| {
+                    d.border_1().border_color(theme.border).bg(theme.button_bg)
+                })
+                .when(primary && !enabled, |d| {
+                    d.bg(theme.button_active).text_color(theme.fg_muted)
+                })
+                .when(enabled, |d| d.cursor_pointer())
+                .child(label)
+        };
+        let buttons = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .pt_1()
+            .child(
+                button("rename-replace", "置き換え", false, true)
+                    .tooltip(crate::chrome::Tooltip::text(
+                        "プレビューの名前をブロックに分け直して、続けて編集する",
+                        None,
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| this.replace_step(window, cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child("タグと拡張子はそのまま残ります"),
+            )
+            .child(
+                button("rename-cancel", "キャンセル（Esc）", false, true)
+                    .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+            )
+            .child(
+                button("rename-commit", "書き換え（Enter）", true, can_commit).when(
+                    can_commit,
+                    |d| {
+                        d.on_click(
+                            cx.listener(|this, _, window, cx| this.commit_rename(window, cx)),
+                        )
+                    },
+                ),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(title)
+            .child(section("元の名前"))
+            .child(originals)
+            .child(blocks_header)
+            .child(row)
+            .child(section("プレビュー"))
+            .child(preview)
+            .child(buttons)
+            .into_any_element()
+    }
+
+    /// ブロックの括弧の選択肢。
+    fn bracket_menu(
+        &self,
+        ix: usize,
+        mixed: bool,
+        current: BracketChoice,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = *theme;
+        let mut choices: Vec<(String, BracketChoice)> = Vec::new();
+        if mixed {
+            choices.push(("そのまま".to_owned(), BracketChoice::Keep));
+        }
+        choices.push(("括弧なし".to_owned(), BracketChoice::Set(None)));
+        for b in Bracket::ALL {
+            choices.push((b.label(), BracketChoice::Set(Some(b))));
+        }
+        let mut panel = div()
+            .id(("bracket-menu", ix))
+            .occlude()
+            .mt_1()
+            .p_1()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover_bg)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .min_w(px(110.0));
+        for (k, (label, choice)) in choices.into_iter().enumerate() {
+            let on = choice == current;
+            panel = panel.child(
+                div()
+                    .id(("bracket-choice", k))
+                    .px_2()
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.0))
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(on, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                    .hover(move |s| s.bg(theme.selection).text_color(theme.selection_fg))
+                    .child(if on {
+                        format!("✓ {label}")
+                    } else {
+                        format!("　 {label}")
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(e) = this.rename_editor_mut()
+                            && let Some(b) = e.boxes.get_mut(ix)
+                        {
+                            b.bracket = choice;
+                            e.bracket_menu = None;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        panel
+    }
+}
+
+/// 入力欄の幅の見積もり（ピクセル）。半角は約 8、全角は約 14。
+fn text_width(text: &str) -> f32 {
+    text.chars()
+        .map(|c| if c.is_ascii() { 8.0 } else { 14.0 })
+        .sum::<f32>()
+        + 12.0
+}

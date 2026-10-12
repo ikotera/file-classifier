@@ -52,41 +52,11 @@ impl Workspace {
                 })
                 .into_any_element(),
             Dialog::Settings { fonts } => self.render_settings(fonts, theme, cx).into_any_element(),
-            Dialog::Rename { input, suffix, .. } => div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(div().text_sm().child("名前の変更"))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.bg)
-                        .text_sm()
-                        .child(div().flex_1().min_w_0().child(input.clone()))
-                        // タグと拡張子は変えない（表示のみ）
-                        .child(div().flex_shrink_0().text_color(theme.fg_muted).child(suffix.clone())),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.fg_muted)
-                        .child("タグと拡張子はそのまま残ります"),
-                )
-                .child({
-                    let input = input.clone();
-                    dialog_buttons("変更（Enter）", theme, cx, move |this, window, cx| {
-                        let base = input.read(cx).content().to_owned();
-                        this.submit_rename(base, window, cx);
-                    })
-                })
-                .into_any_element(),
+            Dialog::Rename(editor) => self.render_rename_editor(editor, theme, cx),
+        };
+        let (rename, offset) = match self.dialog.as_ref() {
+            Some(Dialog::Rename(e)) => (true, e.offset),
+            _ => (false, (0.0, 0.0)),
         };
         Some(
             div()
@@ -98,6 +68,12 @@ impl Workspace {
                 .justify_center()
                 .bg(hsla(0.0, 0.0, 0.0, 0.35))
                 .occlude()
+                // 背景がその下へのマウスの動きを遮るので、画面のドラッグ（R-062）はここでも受ける
+                .on_mouse_move(cx.listener(Self::on_drag_move))
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.end_drag(cx)),
+                )
                 .child(
                     div()
                         .key_context(DIALOG_CONTEXT)
@@ -108,7 +84,11 @@ impl Workspace {
                         .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                             this.close_dialog(window, cx)
                         }))
-                        .w(px(680.0))
+                        .w(px(if rename { 820.0 } else { 680.0 }))
+                        // 名前の変更画面は題名のドラッグで動かせる（R-062）
+                        .relative()
+                        .left(px(offset.0))
+                        .top(px(offset.1))
                         .max_h(gpui::relative(0.8))
                         .flex()
                         .flex_col()
