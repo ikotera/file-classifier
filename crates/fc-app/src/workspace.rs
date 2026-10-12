@@ -61,7 +61,8 @@ actions!(
         ViewList,
         ViewIcons,
         ToggleHidden,
-        RebuildIndex
+        RebuildIndex,
+        OpenSettings
     ]
 );
 
@@ -106,6 +107,7 @@ builtin_keys! {
     "cmd-1" => ViewList,
     "cmd-2" => ViewIcons,
     "cmd-shift-." => ToggleHidden,
+    "cmd-," => OpenSettings,
     // Enter は確認画面では「実行」、それ以外では名前変更（Finder と同じ）
     "enter" => Confirm,
     "escape" => Dismiss,
@@ -126,7 +128,8 @@ const CAPTURE_CONTEXT: &str = "CapturingShortcut";
 /// 確認画面のキー操作の文脈名。
 pub const DIALOG_CONTEXT: &str = "Dialog";
 
-pub(crate) const ROW_HEIGHT: f32 = 24.0;
+/// 行の高さ（rem。文字の基準の大きさに比例する。R-026）。
+pub(crate) const ROW_REMS: f32 = 1.5;
 const INDENT: f32 = 16.0;
 
 /// 開いているダイアログ。
@@ -141,6 +144,8 @@ pub(crate) enum Dialog {
         target: PathBuf,
         suffix: String,
     },
+    /// 設定画面（R-026）。`fonts` はシステムに入っているフォントファミリー。
+    Settings { fonts: Vec<SharedString> },
 }
 
 pub struct Workspace {
@@ -313,6 +318,7 @@ impl Workspace {
             alias_conflicts_seen: 0,
             idx: Default::default(),
         };
+        window.set_rem_size(px(this.ui.appearance.font_size));
         this.load(start, cx);
         this.start_index(cx);
         this
@@ -1601,6 +1607,39 @@ impl Workspace {
         }
     }
 
+    /// 設定画面を開く（R-026）。
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let mut fonts: Vec<String> = cx.text_system().all_font_names();
+        fonts.retain(|f| !f.starts_with('.'));
+        fonts.sort_by_key(|f| f.to_lowercase());
+        fonts.dedup();
+        self.dialog = Some(Dialog::Settings {
+            fonts: fonts.into_iter().map(SharedString::from).collect(),
+        });
+        window.focus(&self.dialog_focus);
+        cx.notify();
+    }
+
+    /// 文字の大きさを変える。行の高さなども比例して変わる（R-026）。
+    pub(crate) fn set_font_size(&mut self, size: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let (min, max) = crate::ui_state::FONT_SIZE_RANGE;
+        let size = size.clamp(min, max);
+        self.ui.appearance.font_size = size;
+        window.set_rem_size(px(size));
+        self.save_ui();
+        cx.notify();
+    }
+
+    /// フォントのファミリーを変える。`None` ならシステム標準（R-026）。
+    pub(crate) fn set_font_family(&mut self, family: Option<String>, cx: &mut Context<Self>) {
+        self.ui.appearance.font_family = family;
+        self.save_ui();
+        cx.notify();
+    }
+
     /// 隠し項目の表示を切り替える（R-030）。
     fn toggle_hidden(&mut self, _: &ToggleHidden, _: &mut Window, cx: &mut Context<Self>) {
         self.ui.show_hidden = !self.ui.show_hidden;
@@ -1722,7 +1761,7 @@ impl Workspace {
                         .whitespace_nowrap()
                         .flex()
                         .items_center()
-                        .h(px(ROW_HEIGHT))
+                        .h(gpui::rems(ROW_REMS))
                         .px_2()
                         .text_sm()
                         .text_color(fg)
@@ -1905,6 +1944,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_preview))
             .on_action(cx.listener(Self::toggle_hidden))
             .on_action(cx.listener(|this, _: &RebuildIndex, _, cx| this.rebuild_index(cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
+            .when_some(self.ui.appearance.font_family.clone(), |d, family| {
+                d.font_family(family)
+            })
             .on_mouse_move(cx.listener(Self::on_drag_move))
             .on_mouse_up(
                 MouseButton::Left,

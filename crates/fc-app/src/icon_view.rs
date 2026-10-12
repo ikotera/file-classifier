@@ -12,15 +12,16 @@ use std::time::Duration;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
-    prelude::FluentBuilder, px,
+    prelude::FluentBuilder,
 };
 
 use crate::theme::Theme;
 use crate::workspace::{Workspace, tag_chip};
 
-const CELL_WIDTH: f32 = 124.0;
-pub(crate) const CELL_HEIGHT: f32 = 150.0;
-const THUMB_SIZE: f32 = 96.0;
+/// セルの大きさ（rem。文字の基準の大きさに比例する。R-026）。
+const CELL_WIDTH_REMS: f32 = 7.75;
+const CELL_HEIGHT_REMS: f32 = 9.375;
+const THUMB_REMS: f32 = 6.0;
 /// サムネイルの大きさ（ピクセル）。Retina で粗くならないよう表示の2倍強。
 const THUMB_PX: u32 = 256;
 /// 1回にまとめて作るサムネイルの数。
@@ -54,7 +55,8 @@ impl Workspace {
         if self.show_preview {
             width -= crate::preview_pane::PANE_WIDTH;
         }
-        ((width / CELL_WIDTH).floor() as usize).max(1)
+        let cell = CELL_WIDTH_REMS * f32::from(window.rem_size());
+        ((width / cell).floor() as usize).max(1)
     }
 
     pub(crate) fn render_icon_rows(
@@ -69,7 +71,7 @@ impl Workspace {
         let mut wanted = Vec::new();
         let rows = range
             .map(|r| {
-                let mut row = div().flex().w_full().h(px(CELL_HEIGHT)).px_2();
+                let mut row = div().flex().w_full().h(gpui::rems(CELL_HEIGHT_REMS)).px_2();
                 for ix in r * cols..((r + 1) * cols).min(self.tree.len()) {
                     let entry = self.tree.rows[ix].entry.clone();
                     if !entry.is_dir() && !self.thumbs.map.contains_key(&entry.path) {
@@ -84,8 +86,8 @@ impl Workspace {
                             .border_color(theme.border)
                             .child(
                                 img(png.clone())
-                                    .max_w(px(THUMB_SIZE))
-                                    .max_h(px(THUMB_SIZE))
+                                    .max_w(gpui::rems(THUMB_REMS))
+                                    .max_h(gpui::rems(THUMB_REMS))
                                     .object_fit(ObjectFit::Contain),
                             )
                             .into_any_element(),
@@ -102,8 +104,8 @@ impl Workspace {
                     row = row.child(
                         div()
                             .id(("cell", ix))
-                            .w(px(CELL_WIDTH))
-                            .h(px(CELL_HEIGHT - 6.0))
+                            .w(gpui::rems(CELL_WIDTH_REMS))
+                            .h(gpui::rems(CELL_HEIGHT_REMS - 0.375))
                             .flex()
                             .flex_col()
                             .items_center()
@@ -119,7 +121,7 @@ impl Workspace {
                             })
                             .child(
                                 div()
-                                    .size(px(THUMB_SIZE))
+                                    .size(gpui::rems(THUMB_REMS))
                                     .flex()
                                     .items_center()
                                     .justify_center()

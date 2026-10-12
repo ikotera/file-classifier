@@ -4,6 +4,7 @@ use std::path::Path;
 
 use fc_core::plan::{Plan, PlanItem};
 use fc_core::validate::Severity;
+use gpui::SharedString;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, hsla, prelude::FluentBuilder, px,
@@ -50,6 +51,7 @@ impl Workspace {
                     })
                 })
                 .into_any_element(),
+            Dialog::Settings { fonts } => self.render_settings(fonts, theme, cx).into_any_element(),
             Dialog::Rename { input, suffix, .. } => div()
                 .flex()
                 .flex_col()
@@ -194,6 +196,120 @@ impl Workspace {
                                 cx.listener(|this, _, window, cx| this.confirm_dialog(window, cx)),
                             )),
                     ),
+            )
+    }
+
+    /// 設定画面（R-026）。変更はすぐ反映し、保存する。
+    fn render_settings(
+        &self,
+        fonts: &[SharedString],
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let a = &self.ui.appearance;
+        let size = a.font_size;
+        let small_button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .w(px(28.0))
+                .flex()
+                .justify_center()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .child(label)
+        };
+        let mut list = div()
+            .id("font-list")
+            .flex()
+            .flex_col()
+            .max_h(px(280.0))
+            .overflow_y_scroll()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.bg);
+        let current = a.font_family.clone();
+        let choices = std::iter::once(None).chain(fonts.iter().map(|f| Some(f.to_string())));
+        for (ix, choice) in choices.enumerate() {
+            let selected = choice == current;
+            let label: SharedString = choice
+                .clone()
+                .map_or_else(|| "システム標準".into(), SharedString::from);
+            let family = choice.clone();
+            list = list.child(
+                div()
+                    .id(("font", ix))
+                    .px_2()
+                    .py_0p5()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.bg(theme.selection).text_color(theme.selection_fg)
+                    })
+                    .when(!selected, |d| d.hover(|s| s.bg(theme.hover)))
+                    // 名前をそのフォントで表示して、見た目を選びやすくする
+                    .when_some(choice, |d, f| d.font_family(f))
+                    .child(label)
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_font_family(family.clone(), cx)),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_base().child("設定"))
+            .child(div().text_sm().text_color(theme.fg_muted).child("フォント"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child("文字の大きさ")
+                    .child(small_button("font-smaller", "−").on_click(cx.listener(
+                        move |this, _, window, cx| this.set_font_size(size - 1.0, window, cx),
+                    )))
+                    .child(
+                        div()
+                            .w(px(36.0))
+                            .flex()
+                            .justify_center()
+                            .child(format!("{size:.0}")),
+                    )
+                    .child(small_button("font-larger", "＋").on_click(cx.listener(
+                        move |this, _, window, cx| this.set_font_size(size + 1.0, window, cx),
+                    )))
+                    .child(small_button("font-reset", "↺").on_click(
+                        cx.listener(|this, _, window, cx| this.set_font_size(16.0, window, cx)),
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.fg_muted)
+                            .child("（11〜24、標準 16）"),
+                    ),
+            )
+            .child(div().text_sm().child("ファミリー"))
+            .child(list)
+            .child(
+                div().flex().justify_end().child(
+                    div()
+                        .id("settings-close")
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .text_sm()
+                        .cursor_pointer()
+                        .bg(theme.selection)
+                        .text_color(theme.selection_fg)
+                        .child("閉じる（Esc）")
+                        .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+                ),
             )
     }
 

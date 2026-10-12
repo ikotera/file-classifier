@@ -22,6 +22,30 @@ pub struct UiState {
     pub show_hidden: bool,
     /// フォルダごとに最後に選んでいた項目（R-032。戻ってきたときに選択を戻す）。
     pub selections: HashMap<PathBuf, Vec<PathBuf>>,
+    /// 外観の設定（R-026）。
+    pub appearance: Appearance,
+}
+
+/// 外観の設定（R-026。設定画面で変える）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    /// フォントのファミリー。`None` ならシステム標準。
+    pub font_family: Option<String>,
+    /// 文字の基準の大きさ（ピクセル）。行の高さなども、これに比例して変わる。
+    pub font_size: f32,
+}
+
+/// 文字の大きさの範囲（ピクセル）。
+pub const FONT_SIZE_RANGE: (f32, f32) = (11.0, 24.0);
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            font_family: None,
+            font_size: 16.0,
+        }
+    }
 }
 
 /// 一覧表示の列の幅（ピクセル）。名前の列は残りの幅を使う（R-022）。

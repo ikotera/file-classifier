@@ -67,7 +67,11 @@ fn main() {
             cx.set_menus(vec![
                 Menu {
                     name: "file-classifier".into(),
-                    items: vec![MenuItem::action("終了", Quit)],
+                    items: vec![
+                        MenuItem::action("設定…", workspace::OpenSettings),
+                        MenuItem::separator(),
+                        MenuItem::action("終了", Quit),
+                    ],
                 },
                 Menu {
                     name: "表示".into(),

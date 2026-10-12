@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::Theme;
-use crate::workspace::{Dialog, KeySlot, ROW_HEIGHT, Workspace, shortcut_label, tag_chip};
+use crate::workspace::{Dialog, KeySlot, ROW_REMS, Workspace, shortcut_label, tag_chip};
 
 pub(crate) const SIDEBAR_WIDTH: f32 = 230.0;
 
@@ -82,7 +82,7 @@ impl Workspace {
                         .items_center()
                         .gap_1()
                         .px_1()
-                        .h(px(ROW_HEIGHT))
+                        .h(gpui::rems(ROW_REMS))
                         .rounded_md()
                         .text_sm()
                         .cursor_pointer()
@@ -159,7 +159,7 @@ impl Workspace {
                     .items_center()
                     .gap_1()
                     .px_1()
-                    .h(px(ROW_HEIGHT))
+                    .h(gpui::rems(ROW_REMS))
                     .rounded_md()
                     .text_sm()
                     .cursor_pointer()
@@ -242,7 +242,7 @@ impl Workspace {
                     .id(("place", ix))
                     .group("row")
                     .px_2()
-                    .h(px(ROW_HEIGHT))
+                    .h(gpui::rems(ROW_REMS))
                     .flex()
                     .items_center()
                     .gap_1()
