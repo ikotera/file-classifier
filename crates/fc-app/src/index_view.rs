@@ -215,6 +215,7 @@ impl Workspace {
                 }
                 this.tree
                     .restore(entries, Vec::new(), keep.unwrap_or_default(), None);
+                this.apply_sort();
                 this.schedule_sizes(cx);
                 this.update_preview(cx);
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);

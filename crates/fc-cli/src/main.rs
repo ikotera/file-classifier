@@ -96,15 +96,39 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AutoAction {
-    /// 自動タグのフォルダ（名前{tg}）のタグを直下のファイルに付ける
+    /// 自動タグのフォルダ（名前{tg}）のタグを中の項目に付ける（既定は直下のファイル）
     Apply {
         dir: PathBuf,
-        /// サブフォルダの中のファイルにも付ける（サブフォルダへ継承）
-        #[arg(short, long)]
-        recursive: bool,
+        /// 継承させる範囲
+        #[arg(short, long, value_enum, default_value_t = Scope::Files)]
+        scope: Scope,
     },
     /// オンかどうかと、中のファイルに付くタグを表示する
     Status { dir: PathBuf },
+}
+
+/// タグを継承させる範囲（R-043〜R-046）。
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Scope {
+    /// 直下のファイル
+    Files,
+    /// 1階層下のサブフォルダ
+    Subfolders,
+    /// 全階層のサブフォルダ
+    AllSubfolders,
+    /// 全階層のサブフォルダとファイル
+    All,
+}
+
+impl Scope {
+    fn to_core(self) -> autotag::InheritScope {
+        match self {
+            Self::Files => autotag::InheritScope::Files,
+            Self::Subfolders => autotag::InheritScope::Subfolders,
+            Self::AllSubfolders => autotag::InheritScope::AllSubfolders,
+            Self::All => autotag::InheritScope::Everything,
+        }
+    }
 }
 
 /// 設定・語彙・ジャーナルをまとめたもの。
@@ -173,9 +197,9 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
             dest: absolute(dest)?,
         },
         Command::Auto { action } => match action {
-            AutoAction::Apply { dir, recursive } => Request::ApplyAutoTags {
+            AutoAction::Apply { dir, scope } => Request::ApplyAutoTags {
                 dirs: vec![absolute(dir)?],
-                recursive: *recursive,
+                scope: scope.to_core(),
             },
             AutoAction::Status { dir } => {
                 let dir = absolute(dir)?;

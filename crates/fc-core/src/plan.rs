@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::autotag;
+use crate::autotag::{self, InheritScope};
 use crate::config::Config;
 use crate::exclude::{ExcludeReason, Exclusions};
 use crate::filename::TaggedName;
@@ -38,9 +38,11 @@ pub enum Request {
         targets: Vec<PathBuf>,
         dest: PathBuf,
     },
-    /// 自動タグのフォルダ（複数可）のタグを、直下のファイルに付ける（R-010・R-027）。
-    /// `recursive` ならサブフォルダの中のファイルにも付ける（UI の「サブフォルダへ継承」）。
-    ApplyAutoTags { dirs: Vec<PathBuf>, recursive: bool },
+    /// 自動タグのフォルダ（複数可）のタグを、`scope` の範囲の項目に付ける（R-010・R-027・R-043〜R-046）。
+    ApplyAutoTags {
+        dirs: Vec<PathBuf>,
+        scope: InheritScope,
+    },
 }
 
 impl Request {
@@ -65,12 +67,8 @@ impl Request {
             Self::Move { targets, dest } => {
                 format!("移動 → {}（{} 件）", name(dest), targets.len())
             }
-            Self::ApplyAutoTags { dirs, recursive } => {
-                let what = if *recursive {
-                    "サブフォルダへ継承"
-                } else {
-                    "自動タグ適用"
-                };
+            Self::ApplyAutoTags { dirs, scope } => {
+                let what = scope.label();
                 match dirs.as_slice() {
                     [dir] => format!("{what} {}", name(dir)),
                     _ => format!("{what}（{} フォルダ）", dirs.len()),
@@ -186,9 +184,9 @@ impl<'a> Planner<'a> {
                     self.move_item(&mut draft, t, dest);
                 }
             }
-            Request::ApplyAutoTags { dirs, recursive } => {
+            Request::ApplyAutoTags { dirs, scope } => {
                 for dir in dirs {
-                    self.apply_auto(&mut draft, dir, *recursive);
+                    self.apply_auto(&mut draft, dir, *scope);
                 }
             }
         }
@@ -245,20 +243,21 @@ impl<'a> Planner<'a> {
         draft.push(path, to, &name, &new_name);
     }
 
-    fn apply_auto(&mut self, draft: &mut Draft, dir: &Path, recursive: bool) {
+    fn apply_auto(&mut self, draft: &mut Draft, dir: &Path, scope: InheritScope) {
         if let Some(reason) = self.exclusions.check(dir) {
             return draft.skip(dir, dir, SkipReason::Excluded(reason));
         }
         let Some(tag) = autotag::auto_tag_of(dir) else {
             return draft.skip(dir, dir, SkipReason::NotAutoTag);
         };
-        let files = if recursive {
-            autotag::walk_files(dir, &mut self.exclusions)
-        } else {
-            autotag::direct_files(dir)
-        };
-        for file in files {
-            self.add_auto_tags(draft, &file, None, std::slice::from_ref(&tag));
+        // 深い物から順に並んでいるので、フォルダの名前を変える前に中の項目の名前が変わる
+        for (path, is_dir) in autotag::inherit_targets(dir, scope, &mut self.exclusions) {
+            if is_dir {
+                let tag = tag.clone();
+                self.retag(draft, &path, |cur| cur.push(tag));
+            } else {
+                self.add_auto_tags(draft, &path, None, std::slice::from_ref(&tag));
+            }
         }
     }
 
@@ -602,28 +601,24 @@ mod tests {
         fs::write(pj.join("x.txt"), "").unwrap();
         fs::write(pj.join("資料/y{pa}.txt"), "").unwrap();
         fs::write(pj.join("資料/z.txt"), "").unwrap();
+        let auto = |scope| Request::ApplyAutoTags {
+            dirs: vec![pj.clone()],
+            scope,
+        };
         // 直下のファイルだけ
-        let p = plan(
-            r,
-            Request::ApplyAutoTags {
-                dirs: vec![pj.clone()],
-                recursive: false,
-            },
-        );
+        let p = plan(r, auto(InheritScope::Files));
         assert_eq!(names(&p), [("x.txt".into(), "x{pa}.txt".into())]);
-        // サブフォルダへ継承: サブフォルダの中にも付ける（既に付いている物は変更不要）
-        let p = plan(
-            r,
-            Request::ApplyAutoTags {
-                dirs: vec![pj.clone()],
-                recursive: true,
-            },
-        );
+        // サブフォルダへ継承: 1階層下のフォルダだけ（中のファイルには付けない。R-043）
+        let p = plan(r, auto(InheritScope::Subfolders));
+        assert_eq!(names(&p), [("資料".into(), "資料{pa}".into())]);
+        // 全階層のサブフォルダとファイル: 中の項目が先、フォルダが後（既に付いている物は変更不要）
+        let p = plan(r, auto(InheritScope::Everything));
         assert_eq!(
             names(&p),
             [
+                ("z.txt".into(), "z{pa}.txt".into()),
                 ("x.txt".into(), "x{pa}.txt".into()),
-                ("z.txt".into(), "z{pa}.txt".into())
+                ("資料".into(), "資料{pa}".into()),
             ]
         );
         assert_eq!(p.unchanged, 1);
@@ -633,7 +628,7 @@ mod tests {
             r,
             Request::ApplyAutoTags {
                 dirs: vec![r.join("普通")],
-                recursive: false,
+                scope: InheritScope::Files,
             },
         );
         assert_eq!(p.items[0].skip, Some(SkipReason::NotAutoTag));

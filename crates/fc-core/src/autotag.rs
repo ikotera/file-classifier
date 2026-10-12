@@ -2,7 +2,8 @@
 //!
 //! タグが1つだけ付いたフォルダ（`仕事{wk}`）は自動タグのフォルダで、そのタグを直下のファイル名に
 //! 書き込む。付けるのは、アプリでそのフォルダへ移したとき、フォルダにタグを付けたとき（確認画面で提案）、
-//! 手動で付け直したとき。サブフォルダの中のファイルへは自動では付けず、UI の「サブフォルダへ継承」で付ける。
+//! 手動で継承したとき。サブフォルダやその中のファイルへは自動では付けず、継承の範囲（[`InheritScope`]）を
+//! 選んで付ける（R-043〜R-046）。
 //!
 //! 自動タグのフォルダの名前（タグを除いた部分。上の例では「仕事」）は、そのタグの別名として扱う。
 //! 同じタグに異なるフォルダ名があると混乱するため、[`FolderAliases::conflicts`] で検出して変更を促す（R-028）。
@@ -110,10 +111,71 @@ impl FolderAliases {
     }
 }
 
+/// フォルダのタグを継承させる範囲（R-043〜R-046）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InheritScope {
+    /// 直下のファイル（「ファイルへタグを継承」）。
+    Files,
+    /// 1階層下のサブフォルダ（「サブフォルダへタグを継承」。中のファイルには付けない）。
+    Subfolders,
+    /// 全ての階層のサブフォルダ（ファイルには付けない）。
+    AllSubfolders,
+    /// 全ての階層のサブフォルダとファイル。
+    Everything,
+}
+
+impl InheritScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Files => "ファイルへタグを継承",
+            Self::Subfolders => "サブフォルダへタグを継承",
+            Self::AllSubfolders => "全階層のサブフォルダへタグを継承",
+            Self::Everything => "全階層のサブフォルダとファイルへタグを継承",
+        }
+    }
+}
+
+/// `dir` のタグを継承させる項目と、それがフォルダかどうか。
+/// 深い物から順に並べる（フォルダの名前を変える前に、その中の項目の名前を変えるため）。
+pub fn inherit_targets(
+    dir: &Path,
+    scope: InheritScope,
+    exclusions: &mut Exclusions,
+) -> Vec<(PathBuf, bool)> {
+    let (files, dirs, deep) = match scope {
+        InheritScope::Files => (true, false, false),
+        InheritScope::Subfolders => (false, true, false),
+        InheritScope::AllSubfolders => (false, true, true),
+        InheritScope::Everything => (true, true, true),
+    };
+    let mut items: Vec<(PathBuf, bool)> = walk(dir, exclusions, deep)
+        .into_iter()
+        .filter(|(_, is_dir)| if *is_dir { dirs } else { files })
+        .collect();
+    items.sort_by(|(a, _), (b, _)| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    items
+}
+
 /// `root` の下のファイル（フォルダは含まない）を列挙する。対象外のフォルダには立ち入らない。
 /// シンボリックリンクはたどらない。読めないフォルダは飛ばす。
 pub fn walk_files(root: &Path, exclusions: &mut Exclusions) -> Vec<PathBuf> {
-    let mut files = Vec::new();
+    let mut files: Vec<PathBuf> = walk(root, exclusions, true)
+        .into_iter()
+        .filter(|(_, is_dir)| !is_dir)
+        .map(|(p, _)| p)
+        .collect();
+    files.sort();
+    files
+}
+
+/// `root` の下のファイルとフォルダ（隠し項目と対象外のフォルダは含まない）。`deep` でなければ直下だけ。
+fn walk(root: &Path, exclusions: &mut Exclusions, deep: bool) -> Vec<(PathBuf, bool)> {
+    let mut found = Vec::new();
     let mut stack = vec![root.to_owned()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -121,18 +183,23 @@ pub fn walk_files(root: &Path, exclusions: &mut Exclusions) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else { continue };
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
             let path = entry.path();
             if ft.is_dir() {
                 if exclusions.check_dir_entry(&path).is_none() {
-                    stack.push(path);
+                    if deep {
+                        stack.push(path.clone());
+                    }
+                    found.push((path, true));
                 }
-            } else if ft.is_file() && !entry.file_name().to_string_lossy().starts_with('.') {
-                files.push(path);
+            } else if ft.is_file() {
+                found.push((path, false));
             }
         }
     }
-    files.sort();
-    files
+    found
 }
 
 #[cfg(test)]
@@ -208,5 +275,32 @@ mod tests {
         let mut ex = Exclusions::new(Vec::new(), r.join("data"));
         let files = walk_files(&r.join("a"), &mut ex);
         assert_eq!(files, [r.join("a/1.txt"), r.join("a/b/2.txt")]);
+    }
+
+    #[test]
+    fn inherit_scopes() {
+        let tmp = tempdir();
+        let r = tmp.path();
+        fs::create_dir_all(r.join("a/b/c")).unwrap();
+        fs::create_dir_all(r.join("a/.hidden")).unwrap();
+        for f in ["a/1.txt", "a/b/2.txt", "a/b/c/3.txt"] {
+            fs::write(r.join(f), "").unwrap();
+        }
+        let mut ex = Exclusions::new(Vec::new(), r.join("data"));
+        let a = r.join("a");
+        let mut run = |scope| -> Vec<String> {
+            inherit_targets(&a, scope, &mut ex)
+                .into_iter()
+                .map(|(p, _)| p.strip_prefix(&a).unwrap().display().to_string())
+                .collect()
+        };
+        assert_eq!(run(InheritScope::Files), ["1.txt"]);
+        assert_eq!(run(InheritScope::Subfolders), ["b"]);
+        // 深い物が先
+        assert_eq!(run(InheritScope::AllSubfolders), ["b/c", "b"]);
+        assert_eq!(
+            run(InheritScope::Everything),
+            ["b/c/3.txt", "b/2.txt", "b/c", "1.txt", "b"]
+        );
     }
 }

@@ -199,11 +199,16 @@ pub fn plan_undo(journal: &Journal, op_id: Option<&str>) -> Result<(Plan, String
             .find(|o| o.undo_of.is_none() && !o.succeeded.is_empty() && !undone(&o.id))
             .ok_or(SelectError::NothingToDo)?,
     };
-    let items = target
-        .succeeded
-        .iter()
+    // 後から実行した件がフォルダの名前を変えていると、先の件の変更後のパスは今そこに無い。
+    // 取り消しは後の件から戻すので、各件はその時点の位置（後の件の変更を当てはめた位置）で確かめる
+    let done = &target.succeeded;
+    let items = (0..done.len())
         .rev()
-        .map(|(from, to)| reverse_item(to, from))
+        .map(|i| {
+            let (from, to) = &done[i];
+            let now = |p: &Path| moved_by(p, &done[i + 1..]);
+            reverse_item_at(to, from, &now(to), &now(from))
+        })
         .collect();
     let plan = Plan {
         description: format!("取り消し: {}", target.description),
@@ -276,9 +281,14 @@ fn find<'a>(ops: &'a [OpSummary], id: &str) -> Result<&'a OpSummary, SelectError
 
 /// `from → to` の1件を、現在のファイルの状態で検証して作る。
 fn reverse_item(from: &Path, to: &Path) -> PlanItem {
-    let skip = if from.symlink_metadata().is_err() {
+    reverse_item_at(from, to, from, to)
+}
+
+/// `from → to` の1件を作る。検証は、今それぞれがある位置 `from_now`・`to_now` で行う。
+fn reverse_item_at(from: &Path, to: &Path, from_now: &Path, to_now: &Path) -> PlanItem {
+    let skip = if from_now.symlink_metadata().is_err() {
         Some(SkipReason::Missing)
-    } else if to.symlink_metadata().is_ok() && !same_file(from, to) {
+    } else if to_now.symlink_metadata().is_ok() && !same_file(from_now, to_now) {
         Some(SkipReason::Collision)
     } else {
         None
@@ -289,6 +299,21 @@ fn reverse_item(from: &Path, to: &Path) -> PlanItem {
         issues: Vec::new(),
         skip,
     }
+}
+
+/// `renames` を順に実行した後に、`path` がある位置。
+fn moved_by(path: &Path, renames: &[(PathBuf, PathBuf)]) -> PathBuf {
+    let mut path = path.to_owned();
+    for (from, to) in renames {
+        if let Ok(rest) = path.strip_prefix(from) {
+            path = if rest.as_os_str().is_empty() {
+                to.clone()
+            } else {
+                to.join(rest)
+            };
+        }
+    }
+    path
 }
 
 #[cfg(test)]
@@ -318,6 +343,30 @@ mod tests {
             targets,
             tags: vec![TagName::new(tag).unwrap()],
         })
+    }
+
+    #[test]
+    fn undo_nested_folder_renames() {
+        // 中のフォルダ、外のフォルダの順に名前を変えた操作も、取り消しで全て戻る
+        let tmp = tempdir();
+        let root = tmp.path().join("files");
+        let pj = root.join("案件{pa}");
+        fs::create_dir_all(pj.join("資料/深い")).unwrap();
+        fs::write(pj.join("資料/深い/z.txt"), "").unwrap();
+        let journal = Journal::new(tmp.path().join("journal.jsonl"));
+        let config = Config::default();
+        let vocab = crate::vocab::Vocabulary::default();
+        let plan =
+            Planner::new(&config, &vocab, &tmp.path().join("data")).plan(&Request::ApplyAutoTags {
+                dirs: vec![pj.clone()],
+                scope: crate::autotag::InheritScope::Everything,
+            });
+        let outcome = execute(&plan, &journal, None).unwrap();
+        assert_eq!(outcome.done.len(), 3);
+        assert!(pj.join("資料{pa}/深い{pa}/z{pa}.txt").exists());
+        let (_, outcome) = undo(&journal, None).unwrap();
+        assert_eq!(outcome.done.len(), 3);
+        assert!(pj.join("資料/深い/z.txt").exists());
     }
 
     #[test]

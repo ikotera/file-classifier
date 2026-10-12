@@ -1,4 +1,4 @@
-//! 配色。macOS の外観（ライト・ダーク）に合わせて切り替える。
+//! 配色。macOS の外観（ライト・ダーク）に合わせて切り替える。色は Finder に合わせる（R-048）。
 
 use gpui::{Hsla, WindowAppearance, hsla, rgb};
 
@@ -15,7 +15,10 @@ pub struct Theme {
     pub selection: Hsla,
     pub selection_fg: Hsla,
     pub selection_unfocused: Hsla,
-    pub chip_fg: Hsla,
+    /// バルーンやメニューの背景。
+    pub popover_bg: Hsla,
+    /// ツールバーの押されている（選ばれている）ボタンの背景。
+    pub button_active: Hsla,
 }
 
 impl Theme {
@@ -29,34 +32,36 @@ impl Theme {
     fn dark() -> Self {
         Self {
             bg: rgb(0x1e1e1e).into(),
-            sidebar_bg: rgb(0x262626).into(),
-            toolbar_bg: rgb(0x2b2b2b).into(),
-            fg: rgb(0xe6e6e6).into(),
-            fg_muted: rgb(0x9a9a9a).into(),
-            border: rgb(0x3a3a3a).into(),
-            row_alt: rgb(0x232323).into(),
-            hover: rgb(0x2e2e2e).into(),
-            selection: rgb(0x2457c5).into(),
+            sidebar_bg: rgb(0x2a2a2c).into(),
+            toolbar_bg: rgb(0x262628).into(),
+            fg: rgb(0xe8e8e8).into(),
+            fg_muted: rgb(0x9a9a9e).into(),
+            border: rgb(0x3a3a3c).into(),
+            row_alt: rgb(0x252527).into(),
+            hover: rgb(0x38383a).into(),
+            selection: rgb(0x0a5bd8).into(),
             selection_fg: rgb(0xffffff).into(),
-            selection_unfocused: rgb(0x464646).into(),
-            chip_fg: rgb(0xffffff).into(),
+            selection_unfocused: rgb(0x48484a).into(),
+            popover_bg: rgb(0x323234).into(),
+            button_active: rgb(0x48484a).into(),
         }
     }
 
     fn light() -> Self {
         Self {
             bg: rgb(0xffffff).into(),
-            sidebar_bg: rgb(0xf2f2f2).into(),
-            toolbar_bg: rgb(0xebebeb).into(),
-            fg: rgb(0x1f1f1f).into(),
-            fg_muted: rgb(0x707070).into(),
-            border: rgb(0xd6d6d6).into(),
-            row_alt: rgb(0xf6f6f6).into(),
-            hover: rgb(0xececec).into(),
-            selection: rgb(0x2f6bdb).into(),
+            sidebar_bg: rgb(0xededef).into(),
+            toolbar_bg: rgb(0xfbfbfb).into(),
+            fg: rgb(0x1d1d1f).into(),
+            fg_muted: rgb(0x86868b).into(),
+            border: rgb(0xdcdcde).into(),
+            row_alt: rgb(0xf4f5f5).into(),
+            hover: rgb(0xe3e3e5).into(),
+            selection: rgb(0x0064e1).into(),
             selection_fg: rgb(0xffffff).into(),
-            selection_unfocused: rgb(0xdcdcdc).into(),
-            chip_fg: rgb(0xffffff).into(),
+            selection_unfocused: rgb(0xdcdcde).into(),
+            popover_bg: rgb(0xffffff).into(),
+            button_active: rgb(0xdcdcde).into(),
         }
     }
 }

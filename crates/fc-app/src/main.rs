@@ -3,6 +3,7 @@
 //! 起動: `file-classifier [フォルダ]`（省略時はホーム）。`FC_MEASURE=1` で初回描画までの時間を表示する。
 
 mod assets;
+mod chrome;
 mod context_menu;
 mod dialog;
 mod file_icons;
@@ -98,6 +99,12 @@ fn main() {
             let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // Finder と同じく、タイトルバーとツールバーを一体にする（R-048）
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some("file-classifier".into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(gpui::point(px(18.0), px(19.0))),
+                    }),
                     ..Default::default()
                 },
                 move |window, cx| {
@@ -108,6 +115,8 @@ fn main() {
                     ws
                 },
             );
+            // ツールバーのボタンを続けて押したときに、macOS がウィンドウを拡大しないようにする（R-048）
+            fc_mac::window::disable_native_move();
             if let Err(err) = opened {
                 eprintln!("ウィンドウを開けませんでした: {err}");
                 cx.quit();

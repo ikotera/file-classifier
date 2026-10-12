@@ -2,8 +2,9 @@
 //!
 //! - フォルダアイコンのクリック: そのフォルダを右ペインに表示する（R-003）。
 //! - フォルダ名のクリック: 右ペインの選択項目をそのフォルダへ移動する（R-002）。
-//! - タグ名のクリック: 選択項目にタグを付ける。「−」で外す（Q7: 付与と削除は別の操作）。
-//! - ショートカットの表示のクリック: 入力モードになり、次に押したキーを割り当てる（R-004）。
+//! - タグのクリック: そのタグの項目を一覧する（仮想フォルダ）。右クリックで選択項目に付ける。「−」で外す。
+//! - ショートカットの表示（アイコンの左。R-049）のクリック: 入力モードになり、次に押したキーを割り当てる（R-004）。
+//!   タグを外すショートカットは表示しない（R-049。割り当て済みのキーは引き続き使える）。
 
 use std::path::Path;
 
@@ -17,19 +18,24 @@ use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::Theme;
 use crate::workspace::{Dialog, KeySlot, ROW_REMS, Workspace, shortcut_label};
 
-pub(crate) const SIDEBAR_WIDTH: f32 = 230.0;
-
 impl Workspace {
     pub(crate) fn render_sidebar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        // Finder と同じく、見出しは小さな太字（説明はマウスを載せるとバルーンで出す）
         let header = |label: &'static str, plus: gpui::Stateful<gpui::Div>| {
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .px_2()
-                .pt_2()
+                .pt_3()
                 .pb_1()
-                .child(div().text_xs().text_color(theme.fg_muted).child(label))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.fg_muted)
+                        .child(label),
+                )
                 .child(plus)
         };
         let plus = |id: &'static str| {
@@ -43,17 +49,14 @@ impl Workspace {
                 .hover(|s| s.bg(theme.hover))
                 .child("＋")
         };
+        let tip = crate::chrome::Tooltip::text;
         let mut pane = div()
             .id("sidebar")
             .flex()
             .flex_col()
-            .w(px(SIDEBAR_WIDTH))
-            .flex_shrink_0()
-            .h_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
-            .bg(theme.sidebar_bg)
-            .border_r_1()
-            .border_color(theme.border)
             .px_2()
             .pb_2();
 
@@ -61,12 +64,14 @@ impl Workspace {
         pane = pane.child(header(
             "Targets",
             plus("add-folder")
+                .tooltip(tip(
+                    "右ペインで選んだフォルダ（無ければ表示中のフォルダ）を登録",
+                    None,
+                ))
                 .on_click(cx.listener(|this, _, _, cx| this.register_selected_folders(cx))),
         ));
         if self.registry.folders.is_empty() {
             pane = pane.child(hint("右ペインでフォルダを選んで ＋", theme));
-        } else {
-            pane = pane.child(hint("クリック: 開く／右クリック: 移動", theme));
         }
         for (ix, f) in self.registry.folders.iter().enumerate() {
             let path = f.path.clone();
@@ -88,6 +93,11 @@ impl Workspace {
                         .cursor_pointer()
                         .when(active, |d| d.bg(theme.selection_unfocused))
                         .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
+                        .tooltip(tip(
+                            "クリック: 開く／右クリック: 選択項目をここへ移動",
+                            None,
+                        ))
+                        .child(self.key_badge(KeySlot::Folder(ix), &f.key, theme, cx))
                         .child(crate::file_icons::icon_element(
                             self.icon_for_path(
                                 &path,
@@ -106,7 +116,6 @@ impl Workspace {
                                 .text_color(if missing { theme.fg_muted } else { theme.fg })
                                 .child(folder_label(&path)),
                         )
-                        .child(self.key_badge(KeySlot::Folder(ix), &f.key, theme, cx))
                         .child(remove_button(("unregister-folder", ix), theme).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -135,12 +144,11 @@ impl Workspace {
         pane = pane.child(header(
             "タグ",
             plus("add-tag")
+                .tooltip(tip("タグを登録", None))
                 .on_click(cx.listener(|this, _, window, cx| this.open_add_tag(window, cx))),
         ));
         if self.registry.tags.is_empty() {
             pane = pane.child(hint("＋ でタグを登録", theme));
-        } else {
-            pane = pane.child(hint("クリック: 一覧／右クリック: 付与", theme));
         }
         for (ix, t) in self.registry.tags.iter().enumerate() {
             let add = t.name.clone();
@@ -179,6 +187,11 @@ impl Workspace {
                     .cursor_pointer()
                     .when(showing, |d| d.bg(theme.selection_unfocused))
                     .when(!showing, |d| d.hover(|s| s.bg(theme.hover)))
+                    .tooltip(tip(
+                        "クリック: 一覧（仮想フォルダ）／右クリック: 選択項目に付与",
+                        None,
+                    ))
+                    .child(self.key_badge(KeySlot::TagAdd(ix), &t.add_key, theme, cx))
                     // タグは仮想フォルダとして、Finder のスマートフォルダのアイコンで示す（R-039）
                     .child(crate::file_icons::icon_element(
                         self.smart_folder_icon(cx),
@@ -204,7 +217,6 @@ impl Workspace {
                                 )
                             }),
                     )
-                    .child(self.key_badge(KeySlot::TagAdd(ix), &t.add_key, theme, cx))
                     .child(
                         div()
                             .id(("tag-remove", ix))
@@ -216,6 +228,7 @@ impl Workspace {
                             .text_xs()
                             .text_color(theme.fg_muted)
                             .hover(|s| s.bg(theme.border))
+                            .tooltip(tip("選択項目からこのタグを外す", None))
                             .child("−")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -223,7 +236,6 @@ impl Workspace {
                                 this.remove_tags(vec![remove.clone()], window, cx);
                             })),
                     )
-                    .child(self.key_badge(KeySlot::TagRemove(ix), &t.remove_key, theme, cx))
                     .child(
                         remove_button(("unregister-tag", ix), theme).on_click(cx.listener(
                             move |this, _, _, cx| {
@@ -253,7 +265,12 @@ impl Workspace {
         // Locations（既定はホーム・iCloud Drive・Macintosh HD。＋で追加。R-031）
         pane = pane.child(header(
             "Locations",
-            plus("add-location").on_click(cx.listener(|this, _, _, cx| this.register_location(cx))),
+            plus("add-location")
+                .tooltip(tip(
+                    "右ペインで選んだフォルダ（無ければ表示中のフォルダ）を追加",
+                    None,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.register_location(cx))),
         ));
         let defaults = default_locations();
         let n_defaults = defaults.len();
@@ -270,7 +287,7 @@ impl Workspace {
                 div()
                     .id(("place", ix))
                     .group("row")
-                    .px_2()
+                    .px_1()
                     .h(gpui::rems(ROW_REMS))
                     .flex()
                     .items_center()
@@ -307,7 +324,27 @@ impl Workspace {
                     })),
             );
         }
-        pane
+        // 上端は信号機のボタンとツールバーの高さぶん空ける（Finder と同じ配置。R-048）
+        div()
+            .flex()
+            .flex_col()
+            .w(px(self.ui.sidebar_width))
+            .flex_shrink_0()
+            .h_full()
+            .bg(theme.sidebar_bg)
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .id("sidebar-titlebar")
+                    .h(px(crate::workspace::TOOLBAR_HEIGHT))
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        crate::workspace::titlebar_mouse_down,
+                    ),
+            )
+            .child(pane)
     }
 
     /// ショートカットの表示。クリックすると入力モードになり、次に押したキーを割り当てる（R-004）。

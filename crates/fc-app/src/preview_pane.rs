@@ -22,8 +22,6 @@ use gpui::{
 use crate::theme::Theme;
 use crate::workspace::{TogglePreview, Workspace, tag_chip};
 
-/// ペインの幅。
-pub(crate) const PANE_WIDTH: f32 = 320.0;
 /// サムネイルの大きさ（ピクセル）。Retina でも粗くならないよう表示幅の2倍強にする。
 const THUMBNAIL_PX: u32 = 720;
 /// カーソルが止まってからプレビューを作るまでの時間（キーを押し続けたときに無駄に作らないため）。
@@ -176,6 +174,10 @@ impl Workspace {
                 let alive = this
                     .update(cx, |this, cx| {
                         this.sizes.insert(dir, size);
+                        // サイズで並べているときは、数え終わったフォルダの位置を直す（R-040）
+                        if this.ui.sort.col == crate::ui_state::Col::Size {
+                            this.apply_sort();
+                        }
                         cx.notify();
                     })
                     .is_ok();
@@ -203,17 +205,13 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn render_preview_pane(
-        &self,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    pub(crate) fn render_preview_pane(&self, theme: &Theme) -> Option<impl IntoElement + use<>> {
         if !self.show_preview {
             return None;
         }
         let pane = div()
             .id("preview-pane")
-            .w(px(PANE_WIDTH))
+            .w(px(self.ui.preview_width))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -222,7 +220,7 @@ impl Workspace {
             .p_3()
             .border_l_1()
             .border_color(theme.border)
-            .bg(theme.sidebar_bg)
+            .bg(theme.bg)
             .overflow_y_scroll();
         let Some(state) = &self.preview else {
             return Some(
@@ -243,7 +241,7 @@ impl Workspace {
                 .into_any_element(),
             PreviewContent::Image(path) => div()
                 .w_full()
-                .h(px(PANE_WIDTH))
+                .h(px(self.ui.preview_width - 24.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -304,7 +302,6 @@ impl Workspace {
         for t in &entry.tags {
             tags = tags.child(tag_chip(t, &self.vocab, theme));
         }
-        let _ = cx;
         Some(
             pane.child(
                 div()

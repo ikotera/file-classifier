@@ -2,11 +2,14 @@
 //!
 //! Finder の標準的なコマンド（開く、このアプリケーションで開く、コピー、ゴミ箱に入れる）と、
 //! finder_extension の機能（名前をコピー、パスをコピー、名前で検索）を、選択中の複数項目に実行する。
-//! 自動タグのフォルダ（名前{tg}）を選んでいるときは、付け直しとサブフォルダへの継承も出す（R-027）。
-//! zip・rar の圧縮、解凍、相互変換も出す（R-019）。
+//! 自動タグのフォルダ（名前{tg}）を選んでいるときは、範囲を選んだタグの継承も出す（R-027・R-043〜R-046）。
+//! 選択項目のタグの除去（全て・個別。R-053）と、zip・rar の圧縮、解凍、相互変換も出す（R-019）。
+//! 一覧のタグの札を右クリックしたときは、そのタグの除去だけを出す（R-052）。
 
 use std::path::PathBuf;
 
+use fc_core::autotag::InheritScope;
+use fc_core::tag::TagName;
 use fc_mac::AppInfo;
 use fc_mac::archive::{self, Format};
 use fc_mac::finder_ext;
@@ -47,6 +50,10 @@ pub(crate) enum MenuPage {
     Main,
     /// 「このアプリケーションで開く」のアプリ一覧。
     OpenWith(Vec<AppInfo>),
+    /// 「タグを除去」: 選択項目に付いているタグの一覧（R-053）。
+    RemoveTag(Vec<TagName>),
+    /// 一覧のタグの札を右クリックしたとき（R-052）。
+    Chip(TagName),
 }
 
 impl Workspace {
@@ -64,12 +71,41 @@ impl Workspace {
         window.focus(&self.focus);
         if !self.tree.is_selected(ix) {
             self.tree.click(ix, false, false);
+            self.update_preview(cx);
         }
         self.context_menu = Some(ContextMenu {
             position,
             page: MenuPage::Main,
         });
         cx.notify();
+    }
+
+    /// 一覧のタグの札を右クリックしたとき（R-052）。行の右クリックと同じように選択してから、
+    /// そのタグの除去だけを出す。
+    pub(crate) fn open_chip_menu(
+        &mut self,
+        ix: usize,
+        tag: TagName,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_context_menu(ix, position, window, cx);
+        if let Some(menu) = &mut self.context_menu {
+            menu.page = MenuPage::Chip(tag);
+        }
+    }
+
+    /// 選択項目に付いているタグ（並び順は名前の規則どおり）。
+    fn selection_tags(&self) -> Vec<TagName> {
+        let mut tags: Vec<TagName> = self
+            .tree
+            .selection()
+            .iter()
+            .flat_map(|e| e.tags.iter().cloned())
+            .collect();
+        fc_core::tag::normalize(&mut tags);
+        tags
     }
 
     pub(crate) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
@@ -196,6 +232,7 @@ impl Workspace {
         let count = selection.len();
         let dirs: Vec<_> = selection.iter().filter(|e| e.is_dir()).collect();
         let any_auto = dirs.iter().any(|e| e.auto_tag);
+        let tags = self.selection_tags();
         // 選択が全てアーカイブなら解凍と変換を出す
         let formats: Vec<Option<Format>> = selection
             .iter()
@@ -320,19 +357,51 @@ impl Workspace {
                             }
                         )),
                     )
-                    .when(any_auto, |panel| {
+                    .child(separator())
+                    .child(
+                        item("remove-all-tags".into(), "すべてのタグを除去".into(), "", !tags.is_empty())
+                            .when(!tags.is_empty(), |d| {
+                                let all = tags.clone();
+                                d.on_click(act!(
+                                    |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                                        this.remove_tags(all.clone(), w, cx)
+                                    }
+                                ))
+                            }),
+                    )
+                    .child(
+                        item("remove-tag".into(), "タグを除去 ▸".into(), "", !tags.is_empty())
+                            .when(!tags.is_empty(), |d| {
+                                let list = tags.clone();
+                                d.on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(menu) = &mut this.context_menu {
+                                        menu.page = MenuPage::RemoveTag(list.clone());
+                                        cx.notify();
+                                    }
+                                }))
+                            }),
+                    )
+                    .when(any_auto, |mut panel| {
+                        panel = panel.child(separator());
+                        for (ix, scope) in [
+                            InheritScope::Files,
+                            InheritScope::Subfolders,
+                            InheritScope::AllSubfolders,
+                            InheritScope::Everything,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            panel = panel.child(
+                                item(("inherit", ix).into(), scope.label().into(), "", true).on_click(act!(
+                                    |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                                        this.inherit_tag(scope, w, cx)
+                                    }
+                                )),
+                            );
+                        }
                         panel
-                            .child(separator())
-                            .child(item("auto-apply".into(), "自動タグを付け直す".into(), "", true).on_click(act!(
-                                |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                                    this.reapply_auto_tag(false, w, cx)
-                                }
-                            )))
-                            .child(item("auto-inherit".into(), "サブフォルダへ継承".into(), "", true).on_click(act!(
-                                |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                                    this.reapply_auto_tag(true, w, cx)
-                                }
-                            )))
                     })
                     .child(separator())
                     .child(item("zip".into(), "zip に圧縮".into(), "", count > 0).on_click(act!(
@@ -396,6 +465,43 @@ impl Workspace {
                             }),
                         ),
                     );
+            }
+            MenuPage::RemoveTag(tags) => {
+                panel = panel.child(item("back".into(), "‹ 戻る".into(), "", true).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(menu) = &mut this.context_menu {
+                            menu.page = MenuPage::Main;
+                            cx.notify();
+                        }
+                    }),
+                ));
+                panel = panel.child(separator());
+                for (ix, tag) in tags.iter().enumerate() {
+                    let t = tag.clone();
+                    panel = panel.child(
+                        item(("remove", ix).into(), self.tag_display(tag), "", true).on_click(
+                            act!(|this: &mut Workspace,
+                                  w: &mut Window,
+                                  cx: &mut Context<Workspace>| {
+                                this.remove_tags(vec![t.clone()], w, cx)
+                            }),
+                        ),
+                    );
+                }
+            }
+            MenuPage::Chip(tag) => {
+                let t = tag.clone();
+                let label = if count > 1 {
+                    format!("タグ「{}」を除去（{count} 項目）", self.tag_display(tag))
+                } else {
+                    format!("タグ「{}」を除去", self.tag_display(tag))
+                };
+                panel = panel.child(item("remove-chip".into(), label, "", true).on_click(act!(
+                    |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                        this.remove_tags(vec![t.clone()], w, cx)
+                    }
+                )));
             }
             MenuPage::OpenWith(apps) => {
                 panel = panel.child(item("back".into(), "‹ 戻る".into(), "", true).on_click(

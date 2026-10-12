@@ -295,30 +295,22 @@ impl Workspace {
                     ),
             )
             .child(
-                div()
-                    .id("bold-folders")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .size(px(16.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(theme.border)
-                            .when(a.bold_folders, |d| {
-                                d.bg(theme.selection).text_color(theme.selection_fg)
-                            })
-                            .text_xs()
-                            .child(if a.bold_folders { "✓" } else { "" }),
-                    )
-                    .child("フォルダ名を太字にする")
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_bold_folders(cx))),
+                checkbox(
+                    "bold-folders",
+                    "フォルダ名を太字にする",
+                    a.bold_folders,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_bold_folders(cx))),
+            )
+            .child(
+                checkbox(
+                    "folders-first",
+                    "フォルダをファイルより上に並べる",
+                    a.folders_first,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_folders_first(cx))),
             )
             .child(div().text_sm().child("ファミリー"))
             .child(list)
@@ -441,4 +433,34 @@ fn dialog_buttons(
             button("dialog-ok", ok_label, true)
                 .on_click(cx.listener(move |this, _, window, cx| on_ok(this, window, cx))),
         )
+}
+
+/// 設定画面のチェックボックス。
+fn checkbox(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .border_1()
+                .border_color(theme.border)
+                .when(on, |d| d.bg(theme.selection).text_color(theme.selection_fg))
+                .text_xs()
+                .child(if on { "✓" } else { "" }),
+        )
+        .child(label)
 }

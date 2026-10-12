@@ -16,7 +16,7 @@ use gpui::{
 };
 
 use crate::theme::Theme;
-use crate::workspace::{Workspace, tag_chip};
+use crate::workspace::Workspace;
 
 /// セルの大きさ（rem。文字の基準の大きさに比例する。R-026）。
 const CELL_WIDTH_REMS: f32 = 7.75;
@@ -63,9 +63,9 @@ pub(crate) struct Thumbs {
 impl Workspace {
     /// 右ペインの幅から、アイコン表示の列数を決める。
     pub(crate) fn icon_columns(&self, window: &Window) -> usize {
-        let mut width = f32::from(window.viewport_size().width) - crate::sidebar::SIDEBAR_WIDTH;
+        let mut width = f32::from(window.viewport_size().width) - self.ui.sidebar_width;
         if self.show_preview {
-            width -= crate::preview_pane::PANE_WIDTH;
+            width -= self.ui.preview_width;
         }
         let cell = CELL_WIDTH_REMS * f32::from(window.rem_size());
         ((width / cell).floor() as usize).max(1)
@@ -114,8 +114,8 @@ impl Workspace {
                         ),
                     };
                     let mut tags = div().flex().justify_center().gap_0p5().overflow_hidden();
-                    for t in entry.tags.iter().take(2) {
-                        tags = tags.child(tag_chip(t, &self.vocab, &theme));
+                    for (k, t) in entry.tags.iter().take(2).enumerate() {
+                        tags = tags.child(self.tag_chip_with_menu(ix, k, t, &theme, cx));
                     }
                     row = row.child(
                         div()
@@ -228,9 +228,22 @@ impl Workspace {
         .detach();
     }
 
+    /// 表示を切り替える。アイコン表示ではリスト表示で開いていたサブフォルダを持ち込まず、
+    /// 表示中のフォルダの直下だけを並べる。リスト表示に戻したら開き直す（R-042）。
     pub(crate) fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if self.view_mode != mode {
             self.view_mode = mode;
+            match mode {
+                ViewMode::Icons => {
+                    // 後ろから閉じる（前から閉じると後ろの行の位置がずれる）。開閉の記憶は変えない
+                    for ix in (0..self.tree.len()).rev() {
+                        if self.tree.rows[ix].expanded {
+                            self.tree.collapse(ix);
+                        }
+                    }
+                }
+                ViewMode::List => self.auto_expand(cx),
+            }
             if let Some(c) = self.tree.cursor {
                 self.scroll_to_cursor(c);
             }

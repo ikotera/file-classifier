@@ -1,4 +1,4 @@
-//! 画面の状態の記憶（R-029・R-030・R-032）。`~/.config/file-classifier/ui-state.toml` に保存する。
+//! 画面の状態の記憶（R-029・R-030・R-032・R-040・R-047・R-050）。`~/.config/file-classifier/ui-state.toml` に保存する。
 //!
 //! 設定（`config.toml`）と違い、アプリが操作のたびに書き換える。失われても既定の表示に戻るだけ。
 
@@ -12,10 +12,17 @@ const MAX_EXPANDED: usize = 5000;
 /// 選択を記憶しておくフォルダ数の上限。
 const MAX_SELECTIONS: usize = 500;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiState {
     pub columns: Columns,
+    /// 一覧表示の列の並び（R-050。列名のドラッグで入れ替える）。
+    pub column_order: Vec<Col>,
+    /// 一覧の並び順（R-040。列名のクリックで変える）。
+    pub sort: Sort,
+    /// 左ペインとプレビューペインの幅（ピクセル。R-047）。
+    pub sidebar_width: f32,
+    pub preview_width: f32,
     /// 開いているフォルダ（右ペインのツリー）。
     pub expanded: HashSet<PathBuf>,
     /// 隠し項目を表示するか。
@@ -36,6 +43,68 @@ pub struct Appearance {
     pub font_size: f32,
     /// フォルダ名を太字にするか（R-025・R-035）。
     pub bold_folders: bool,
+    /// フォルダをファイルより上に並べるか（R-041）。
+    pub folders_first: bool,
+}
+
+/// 一覧表示の列（R-050）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Col {
+    Tags,
+    Name,
+    Size,
+    Date,
+}
+
+impl Col {
+    pub const ALL: [Col; 4] = [Col::Tags, Col::Name, Col::Size, Col::Date];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Col::Tags => "タグ",
+            Col::Name => "名前",
+            Col::Size => "サイズ",
+            Col::Date => "変更日",
+        }
+    }
+}
+
+/// 並び順（R-040）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sort {
+    pub col: Col,
+    pub descending: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        Self {
+            col: Col::Name,
+            descending: false,
+        }
+    }
+}
+
+/// 左ペインとプレビューペインの幅の範囲（ピクセル）。
+pub const SIDEBAR_WIDTH_RANGE: (f32, f32) = (150.0, 500.0);
+pub const PREVIEW_WIDTH_RANGE: (f32, f32) = (200.0, 900.0);
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            columns: Columns::default(),
+            column_order: Col::ALL.to_vec(),
+            sort: Sort::default(),
+            sidebar_width: 230.0,
+            preview_width: 320.0,
+            expanded: HashSet::new(),
+            show_hidden: false,
+            selections: HashMap::new(),
+            appearance: Appearance::default(),
+        }
+    }
 }
 
 /// 文字の大きさの範囲（ピクセル）。
@@ -47,6 +116,7 @@ impl Default for Appearance {
             font_family: None,
             font_size: 16.0,
             bold_folders: true,
+            folders_first: true,
         }
     }
 }
@@ -73,10 +143,27 @@ impl Default for Columns {
 impl UiState {
     /// 読み込む。無い・壊れている場合は既定値（壊れていても起動は止めない）。
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        let mut state: Self = std::fs::read_to_string(path)
             .ok()
             .and_then(|t| toml::from_str(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // 列の並びは、全ての列がちょうど1回ずつ現れるときだけ使う
+        let mut order = state.column_order.clone();
+        order.sort_by_key(|c| Col::ALL.iter().position(|a| a == c));
+        if order != Col::ALL {
+            state.column_order = Col::ALL.to_vec();
+        }
+        state
+    }
+
+    /// 列 `col` を、列 `target` の位置へ動かす（R-050）。
+    pub fn move_column(&mut self, col: Col, target: Col) {
+        let Some(to) = self.column_order.iter().position(|c| *c == target) else {
+            return;
+        };
+        self.column_order.retain(|c| *c != col);
+        self.column_order
+            .insert(to.min(self.column_order.len()), col);
     }
 
     /// 保存する。一時ファイルに書いてから置き換える。失敗しても表示には影響しないので無視する。
@@ -118,6 +205,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn move_columns() {
+        let mut s = UiState::default();
+        // 右へ動かすと対象の後ろ、左へ動かすと対象の前に入る
+        s.move_column(Col::Tags, Col::Size);
+        assert_eq!(s.column_order, [Col::Name, Col::Size, Col::Tags, Col::Date]);
+        s.move_column(Col::Date, Col::Name);
+        assert_eq!(s.column_order, [Col::Date, Col::Name, Col::Size, Col::Tags]);
+    }
+
+    #[test]
     fn save_and_load() {
         let dir = std::env::temp_dir().join(format!("fc-ui-state-{}", std::process::id()));
         let path = dir.join("ui-state.toml");
@@ -132,6 +229,10 @@ mod tests {
         assert!(back.expanded.contains(Path::new("/a/b")));
         assert!(back.show_hidden);
         assert_eq!(back.selections[Path::new("/a")], [PathBuf::from("/a/x")]);
+        assert_eq!(back.column_order, Col::ALL);
+        // 列の並びが壊れていたら既定に戻す
+        std::fs::write(&path, "column_order = [\"name\", \"name\"]").unwrap();
+        assert_eq!(UiState::load(&path).column_order, Col::ALL);
         // 壊れたファイルは既定値
         std::fs::write(&path, "columns = ").unwrap();
         assert!(!UiState::load(&path).show_hidden);
