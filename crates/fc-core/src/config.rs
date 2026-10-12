@@ -85,6 +85,11 @@ impl DataDir {
         self.0.join("vocabulary.toml")
     }
 
+    /// 画面の状態（列幅・開閉状態など。アプリが書き換える）。
+    pub fn ui_state_file(&self) -> PathBuf {
+        self.0.join("ui-state.toml")
+    }
+
     pub fn registry_file(&self) -> PathBuf {
         self.0.join("sidebar.toml")
     }

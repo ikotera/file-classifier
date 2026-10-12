@@ -40,8 +40,15 @@ impl Workspace {
                         .child(input.clone()),
                 )
                 .child(div().text_xs().text_color(theme.fg_muted).child(
-                    "英小文字で始まり、英小文字・数字・- のみ（5文字以下を推奨）。語彙の別名も使えます。Enter で登録、Esc で閉じる",
+                    "英小文字で始まり、英小文字・数字・- のみ（5文字以下を推奨）。語彙の別名も使えます",
                 ))
+                .child({
+                    let input = input.clone();
+                    dialog_buttons("登録（Enter）", theme, cx, move |this, window, cx| {
+                        let text = input.read(cx).content().to_owned();
+                        this.submit_tags(&text, window, cx);
+                    })
+                })
                 .into_any_element(),
             Dialog::Rename { input, suffix, .. } => div()
                 .flex()
@@ -68,8 +75,15 @@ impl Workspace {
                     div()
                         .text_xs()
                         .text_color(theme.fg_muted)
-                        .child("タグと拡張子はそのまま残ります。Enter で変更、Esc で閉じる"),
+                        .child("タグと拡張子はそのまま残ります"),
                 )
+                .child({
+                    let input = input.clone();
+                    dialog_buttons("変更（Enter）", theme, cx, move |this, window, cx| {
+                        let base = input.read(cx).content().to_owned();
+                        this.submit_rename(base, window, cx);
+                    })
+                })
                 .into_any_element(),
         };
         Some(
@@ -249,4 +263,40 @@ fn preview_row(item: &PlanItem, theme: &Theme) -> impl IntoElement {
                 .text_color(if bad { gpui::red() } else { gpui::yellow() })
                 .child(text)
         }))
+}
+
+/// 入力画面の下の「キャンセル（Esc）」と実行のボタン（R-023）。
+fn dialog_buttons(
+    ok_label: &'static str,
+    theme: &Theme,
+    cx: &mut Context<Workspace>,
+    on_ok: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> impl IntoElement {
+    let button = |id: &'static str, label: &'static str, primary: bool| {
+        div()
+            .id(id)
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .text_sm()
+            .cursor_pointer()
+            .when(primary, |d| {
+                d.bg(theme.selection).text_color(theme.selection_fg)
+            })
+            .when(!primary, |d| d.border_1().border_color(theme.border))
+            .child(label)
+    };
+    div()
+        .flex()
+        .justify_end()
+        .gap_2()
+        .pt_1()
+        .child(
+            button("dialog-cancel", "キャンセル（Esc）", false)
+                .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx))),
+        )
+        .child(
+            button("dialog-ok", ok_label, true)
+                .on_click(cx.listener(move |this, _, window, cx| on_ok(this, window, cx))),
+        )
 }

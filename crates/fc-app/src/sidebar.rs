@@ -338,7 +338,12 @@ impl Workspace {
     }
 
     /// 入力されたタグ名（語彙の別名も可）を登録する。不正な名前があれば何も登録しない。
-    fn submit_tags(&mut self, text: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_tags(
+        &mut self,
+        text: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut tags = Vec::new();
         for word in text
             .split([',', '、', ' '])

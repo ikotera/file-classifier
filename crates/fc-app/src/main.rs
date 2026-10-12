@@ -2,6 +2,7 @@
 //!
 //! 起動: `file-classifier [フォルダ]`（省略時はホーム）。`FC_MEASURE=1` で初回描画までの時間を表示する。
 
+mod assets;
 mod context_menu;
 mod dialog;
 mod icon_view;
@@ -10,6 +11,7 @@ mod sidebar;
 mod text_input;
 mod theme;
 mod tree;
+mod ui_state;
 mod workspace;
 
 use std::path::PathBuf;
@@ -45,51 +47,66 @@ fn main() {
         .unwrap_or_default();
 
     measure(started, "args/vocab");
-    Application::new().run(move |cx: &mut App| {
-        measure(started, "app run");
-        bind_keys(cx);
-        if std::env::var_os("FC_DEBUG_KEYS").is_some() {
-            cx.observe_keystrokes(|e, _, _| {
-                eprintln!(
-                    "key: {:?} action: {:?}",
-                    e.keystroke,
-                    e.action.as_ref().map(|a| a.name())
-                )
+    Application::new()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
+            measure(started, "app run");
+            bind_keys(cx);
+            if std::env::var_os("FC_DEBUG_KEYS").is_some() {
+                cx.observe_keystrokes(|e, _, _| {
+                    eprintln!(
+                        "key: {:?} action: {:?}",
+                        e.keystroke,
+                        e.action.as_ref().map(|a| a.name())
+                    )
+                })
+                .detach();
+            }
+            cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+            cx.set_menus(vec![
+                Menu {
+                    name: "file-classifier".into(),
+                    items: vec![MenuItem::action("終了", Quit)],
+                },
+                Menu {
+                    name: "表示".into(),
+                    items: vec![
+                        MenuItem::action("一覧", workspace::ViewList),
+                        MenuItem::action("アイコン", workspace::ViewIcons),
+                        MenuItem::separator(),
+                        MenuItem::action("Quick Look ペイン", workspace::TogglePreview),
+                        MenuItem::action("隠しファイルの表示を切り替え", workspace::ToggleHidden),
+                    ],
+                },
+            ]);
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
             })
             .detach();
-        }
-        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
-        cx.set_menus(vec![Menu {
-            name: "file-classifier".into(),
-            items: vec![MenuItem::action("終了", Quit)],
-        }]);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
+
+            let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    measure(started, "window created");
+                    let ws =
+                        cx.new(|cx| Workspace::new(start_dir, config, vocab, data, window, cx));
+                    measure(started, "workspace built");
+                    ws
+                },
+            );
+            if let Err(err) = opened {
+                eprintln!("ウィンドウを開けませんでした: {err}");
                 cx.quit();
             }
-        })
-        .detach();
-
-        let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
-        let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                measure(started, "window created");
-                let ws = cx.new(|cx| Workspace::new(start_dir, config, vocab, data, window, cx));
-                measure(started, "workspace built");
-                ws
-            },
-        );
-        if let Err(err) = opened {
-            eprintln!("ウィンドウを開けませんでした: {err}");
-            cx.quit();
-        }
-        cx.activate(true);
-        measure(started, "window opened");
-    });
+            cx.activate(true);
+            measure(started, "window opened");
+        });
 }
 
 /// パニックの内容と場所を `~/Library/Logs/file-classifier/panic.log` に追記する。

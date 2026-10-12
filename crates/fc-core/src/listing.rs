@@ -43,10 +43,15 @@ impl Entry {
 /// フォルダの中身を名前順（大文字小文字を区別しない）で返す。隠し項目は含めない。
 /// UTF-8 でない名前は、置換文字に変えた表示名で含める（タグは扱えない）。
 pub fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
+    list_dir_with(dir, false)
+}
+
+/// [`list_dir`] と同じだが、`show_hidden` なら名前が `.` で始まる項目も含める（R-030）。
+pub fn list_dir_with(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(dir)? {
         let Ok(item) = item else { continue };
-        if item.file_name().to_string_lossy().starts_with('.') {
+        if !show_hidden && item.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
         let Ok(meta) = item.metadata() else { continue }; // DirEntry::metadata は lstat 相当
@@ -144,6 +149,8 @@ mod tests {
             ("b.pdf", 2, Some(5))
         );
         assert!(entry_for(&r.join("nope")).is_none());
+        let with_hidden = list_dir_with(r, true).unwrap();
+        assert!(with_hidden.iter().any(|e| e.name == ".hidden"));
     }
 
     #[test]

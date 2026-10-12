@@ -18,7 +18,7 @@ use fc_core::config::{Config, DataDir};
 use fc_core::exclude::Exclusions;
 use fc_core::exec::{self, Outcome};
 use fc_core::journal::Journal;
-use fc_core::listing::{Entry, list_dir};
+use fc_core::listing::{Entry, list_dir_with};
 use fc_core::plan::{Plan, Planner, Request};
 use fc_core::registry::Registry;
 use fc_core::search::{self, Query};
@@ -59,7 +59,8 @@ actions!(
         FocusSearch,
         TogglePreview,
         ViewList,
-        ViewIcons
+        ViewIcons,
+        ToggleHidden
     ]
 );
 
@@ -103,6 +104,7 @@ builtin_keys! {
     "cmd-f" => FocusSearch,
     "cmd-1" => ViewList,
     "cmd-2" => ViewIcons,
+    "cmd-shift-." => ToggleHidden,
     // Enter は確認画面では「実行」、それ以外では名前変更（Finder と同じ）
     "enter" => Confirm,
     "escape" => Dismiss,
@@ -125,11 +127,6 @@ pub const DIALOG_CONTEXT: &str = "Dialog";
 
 pub(crate) const ROW_HEIGHT: f32 = 24.0;
 const INDENT: f32 = 16.0;
-const TAGS_WIDTH: f32 = 220.0;
-/// Quick Look ペインを出しているときのタグ列の幅（名前の列が狭くなりすぎないように）。
-const TAGS_WIDTH_WITH_PREVIEW: f32 = 140.0;
-const SIZE_WIDTH: f32 = 90.0;
-const DATE_WIDTH: f32 = 130.0;
 
 /// 開いているダイアログ。
 pub(crate) enum Dialog {
@@ -191,6 +188,18 @@ pub struct Workspace {
     pub(crate) thumbs: crate::icon_view::Thumbs,
     /// 直近の描画でのアイコン表示の列数。
     pub(crate) icon_cols: usize,
+    /// 画面の状態（列幅・開閉状態・隠し項目の表示・フォルダごとの選択）。終了後も保つ（R-029）。
+    pub(crate) ui: crate::ui_state::UiState,
+    /// 列幅をドラッグ中なら、その列と、ドラッグ開始時のマウス位置・列幅（R-022）。
+    col_drag: Option<(Column, f32, f32)>,
+}
+
+/// 幅を変えられる列（R-022）。名前の列は残りの幅を使う。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Column {
+    Tags,
+    Size,
+    Date,
 }
 
 /// 検索の状態（R-017）。
@@ -227,6 +236,7 @@ impl Workspace {
             message = Some((e.to_string(), true));
             Registry::default()
         });
+        let ui_state_path = data.ui_state_file();
         let theme = Theme::for_appearance(window.appearance());
         let search_input = cx.new(|cx| {
             let mut input = TextInput::new("検索（#タグ で絞り込み）", cx);
@@ -290,17 +300,11 @@ impl Workspace {
             view_mode: Default::default(),
             thumbs: Default::default(),
             icon_cols: 1,
+            ui: crate::ui_state::UiState::load(&ui_state_path),
+            col_drag: None,
         };
         this.load(start, cx);
         this
-    }
-
-    fn tags_width(&self) -> f32 {
-        if self.show_preview {
-            TAGS_WIDTH_WITH_PREVIEW
-        } else {
-            TAGS_WIDTH
-        }
     }
 
     pub(crate) fn set_message(
@@ -324,10 +328,11 @@ impl Workspace {
         self.loading = true;
         self.message = None;
         cx.notify();
+        let hidden = self.ui.show_hidden;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { list_dir(&dir) })
+                .spawn(async move { list_dir_with(&dir, hidden) })
                 .await;
             this.update(cx, |this, cx| {
                 if this.generation != generation {
@@ -337,6 +342,8 @@ impl Workspace {
                 match result {
                     Ok(entries) => {
                         this.tree.set_root(entries);
+                        this.restore_selection();
+                        this.auto_expand(cx);
                         this.schedule_sizes(cx);
                         this.update_preview(cx);
                     }
@@ -345,7 +352,11 @@ impl Workspace {
                         this.message = Some((format!("読み込めません: {e}"), true));
                     }
                 }
-                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                // 選択を戻したときはその位置、そうでなければ先頭を表示する
+                match this.tree.cursor {
+                    Some(c) => this.scroll_to_cursor(c),
+                    None => this.scroll.scroll_to_item(0, ScrollStrategy::Top),
+                }
                 cx.notify();
             })
             .ok();
@@ -381,14 +392,15 @@ impl Workspace {
             .map(|r| map(&r.entry.path));
         self.generation += 1;
         let generation = self.generation;
+        let hidden = self.ui.show_hidden;
         cx.spawn(async move |this, cx| {
             let lists = cx
                 .background_executor()
                 .spawn(async move {
-                    let root_list = list_dir(&root);
+                    let root_list = list_dir_with(&root, hidden);
                     let children: Vec<_> = expanded
                         .into_iter()
-                        .filter_map(|d| list_dir(&d).ok().map(|l| (d, l)))
+                        .filter_map(|d| list_dir_with(&d, hidden).ok().map(|l| (d, l)))
                         .collect();
                     (root_list, children)
                 })
@@ -400,6 +412,7 @@ impl Workspace {
                 match lists {
                     (Ok(root_list), children) => {
                         this.tree.restore(root_list, children, selected, cursor);
+                        this.auto_expand(cx);
                         this.schedule_sizes(cx);
                         this.update_preview(cx);
                     }
@@ -419,6 +432,8 @@ impl Workspace {
         if dir == self.current {
             return;
         }
+        // 表示中のフォルダを切り替える前に、そのフォルダの選択を記憶する
+        self.remember_selection();
         self.back
             .push(std::mem::replace(&mut self.current, dir.clone()));
         self.forward.clear();
@@ -427,6 +442,7 @@ impl Workspace {
 
     fn go_back(&mut self, _: &GoBack, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(dir) = self.back.pop() {
+            self.remember_selection();
             self.forward.push(self.current.clone());
             self.load(dir, cx);
         }
@@ -434,6 +450,7 @@ impl Workspace {
 
     fn go_forward(&mut self, _: &GoForward, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(dir) = self.forward.pop() {
+            self.remember_selection();
             self.back.push(self.current.clone());
             self.load(dir, cx);
         }
@@ -456,15 +473,21 @@ impl Workspace {
             return;
         }
         let dir = self.tree.rows[ix].entry.path.clone();
+        if !self.ui.expanded.contains(&dir) {
+            self.ui.set_expanded(&dir, true);
+            self.save_ui();
+        }
         cx.notify();
+        let hidden = self.ui.show_hidden;
         cx.spawn(async move |this, cx| {
             let path = dir.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { list_dir(&path) })
+                .spawn(async move { list_dir_with(&path, hidden) })
                 .await;
             this.update(cx, |this, cx| {
                 this.tree.insert_children(&dir, result.unwrap_or_default());
+                this.auto_expand(cx);
                 this.schedule_sizes(cx);
                 cx.notify();
             })
@@ -473,10 +496,65 @@ impl Workspace {
         .detach();
     }
 
+    /// 前回開いていたフォルダを開き直す（R-029）。中身を読み終えるたびに呼ぶので、深い階層も順に開く。
+    fn auto_expand(&mut self, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            return;
+        }
+        let targets: Vec<usize> = (0..self.tree.len())
+            .filter(|&i| {
+                let r = &self.tree.rows[i];
+                r.entry.is_dir() && !r.expanded && self.ui.expanded.contains(&r.entry.path)
+            })
+            .collect();
+        // 前から開くと後ろの行の位置がずれるので、後ろから開く
+        for ix in targets.into_iter().rev() {
+            self.expand_row(ix, cx);
+        }
+    }
+
+    /// 表示中のフォルダで選んでいる項目を記憶する（R-032。戻ってきたときに選択を戻す）。
+    fn remember_selection(&mut self) {
+        if self.search.is_some() || self.tree.len() == 0 {
+            return;
+        }
+        let selected = self.selected_paths();
+        let dir = self.current.clone();
+        self.ui.remember_selection(&dir, selected);
+        self.save_ui();
+    }
+
+    /// 記憶していた選択を戻す。項目が無くなっていれば、その分は戻さない。
+    fn restore_selection(&mut self) {
+        let Some(saved) = self.ui.selections.get(&self.current) else {
+            return;
+        };
+        let selected: HashSet<PathBuf> = saved.iter().cloned().collect();
+        let cursor = saved.last().cloned();
+        let rows: Vec<_> = self.tree.rows.iter().map(|r| (*r.entry).clone()).collect();
+        self.tree.restore(rows, Vec::new(), selected, cursor);
+        if let Some(c) = self.tree.cursor {
+            self.scroll_to_cursor(c);
+        }
+    }
+
+    pub(crate) fn save_ui(&self) {
+        self.ui.save(&self.data.ui_state_file());
+    }
+
+    /// 行を閉じ、閉じたことを記憶する。
+    fn collapse_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(path) = self.tree.rows.get(ix).map(|r| r.entry.path.clone()) {
+            self.ui.set_expanded(&path, false);
+            self.save_ui();
+        }
+        self.tree.collapse(ix);
+        cx.notify();
+    }
+
     fn toggle_row(&mut self, ix: usize, cx: &mut Context<Self>) {
         if self.tree.rows.get(ix).is_some_and(|r| r.expanded) {
-            self.tree.collapse(ix);
-            cx.notify();
+            self.collapse_row(ix, cx);
         } else {
             self.expand_row(ix, cx);
         }
@@ -1049,7 +1127,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn submit_rename(&mut self, base: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_rename(
+        &mut self,
+        base: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(Dialog::Rename { target, .. }) = &self.dialog else {
             return;
         };
@@ -1197,7 +1280,7 @@ impl Workspace {
             return;
         };
         if self.tree.rows[c].expanded {
-            self.tree.collapse(c);
+            self.collapse_row(c, cx);
         } else if let Some(parent) = self.tree.parent_of(c) {
             self.tree.click(parent, false, false);
             self.scroll.scroll_to_item(parent, ScrollStrategy::Top);
@@ -1372,8 +1455,31 @@ impl Workspace {
             )
     }
 
-    fn render_header(&self, theme: &Theme) -> impl IntoElement {
+    fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let cell = |label: &'static str| div().text_xs().text_color(theme.fg_muted).child(label);
+        // 列の左端の境界をドラッグすると、その列の幅が変わる（R-022）
+        let handle = |col: Column, id: &'static str| {
+            div()
+                .id(id)
+                .absolute()
+                .left(px(-4.0))
+                .top_0()
+                .bottom_0()
+                .w(px(8.0))
+                .cursor_col_resize()
+                .flex()
+                .justify_center()
+                .child(div().w(px(1.0)).h_full().bg(theme.border))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let width = this.column_width(col);
+                        this.col_drag = Some((col, f32::from(e.position.x), width));
+                    }),
+                )
+        };
+        let c = self.ui.columns;
         div()
             .flex()
             .items_center()
@@ -1382,9 +1488,75 @@ impl Workspace {
             .border_b_1()
             .border_color(theme.border)
             .child(cell("名前").flex_1().pl(px(INDENT)))
-            .child(cell("タグ").w(px(self.tags_width())))
-            .child(cell("サイズ").w(px(SIZE_WIDTH)).flex().justify_end())
-            .child(cell("変更日").w(px(DATE_WIDTH)).pl_4())
+            .child(
+                cell("タグ")
+                    .relative()
+                    .pl_1()
+                    .w(px(c.tags))
+                    .flex_shrink_0()
+                    .child(handle(Column::Tags, "resize-tags")),
+            )
+            .child(
+                cell("サイズ")
+                    .relative()
+                    .w(px(c.size))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .child(handle(Column::Size, "resize-size")),
+            )
+            .child(
+                cell("変更日")
+                    .relative()
+                    .w(px(c.date))
+                    .flex_shrink_0()
+                    .pl_4()
+                    .child(handle(Column::Date, "resize-date")),
+            )
+    }
+
+    fn column_width(&self, col: Column) -> f32 {
+        let c = &self.ui.columns;
+        match col {
+            Column::Tags => c.tags,
+            Column::Size => c.size,
+            Column::Date => c.date,
+        }
+    }
+
+    /// 列幅のドラッグ中のマウス移動。左へ動かすと列が広がる（列の左端の境界を動かすため）。
+    fn on_drag_move(&mut self, e: &gpui::MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((col, start_x, start_w)) = self.col_drag else {
+            return;
+        };
+        let width = (start_w - (f32::from(e.position.x) - start_x)).clamp(40.0, 800.0);
+        let c = &mut self.ui.columns;
+        match col {
+            Column::Tags => c.tags = width,
+            Column::Size => c.size = width,
+            Column::Date => c.date = width,
+        }
+        cx.notify();
+    }
+
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if self.col_drag.take().is_some() {
+            self.save_ui();
+            cx.notify();
+        }
+    }
+
+    /// 隠し項目の表示を切り替える（R-030）。
+    fn toggle_hidden(&mut self, _: &ToggleHidden, _: &mut Window, cx: &mut Context<Self>) {
+        self.ui.show_hidden = !self.ui.show_hidden;
+        self.save_ui();
+        let state = if self.ui.show_hidden {
+            "表示します"
+        } else {
+            "隠します"
+        };
+        self.set_message(format!("隠しファイル・フォルダを{state}（⌘⇧.）"), false, cx);
+        self.reload(Vec::new(), cx);
     }
 
     fn render_rows(
@@ -1413,11 +1585,19 @@ impl Workspace {
                         theme.fg_muted,
                     ),
                 };
-                let disclosure = match (entry.is_dir(), row.expanded) {
-                    (false, _) => "",
-                    (true, true) => "▾",
-                    (true, false) => "▸",
-                };
+                // Finder と同じ山形の印。開いたら 90 度回して下向きにする（R-024）
+                let expanded = row.expanded;
+                let disclosure = entry.is_dir().then(|| {
+                    gpui::svg()
+                        .path(crate::assets::CHEVRON_PATH)
+                        .size(px(11.0))
+                        .text_color(muted)
+                        .when(expanded, |s| {
+                            s.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                                std::f32::consts::FRAC_PI_2,
+                            )))
+                        })
+                });
                 let name = div()
                     .flex_1()
                     .flex()
@@ -1429,8 +1609,10 @@ impl Workspace {
                             .id(("disclosure", ix))
                             .w(px(INDENT))
                             .flex_shrink_0()
+                            .flex()
+                            .items_center()
                             .text_color(muted)
-                            .child(disclosure)
+                            .children(disclosure)
                             .when(entry.is_dir(), |d| {
                                 d.cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1442,6 +1624,8 @@ impl Workspace {
                     .child(
                         div()
                             .truncate()
+                            // フォルダは太字（R-025）
+                            .when(entry.is_dir(), |d| d.font_weight(gpui::FontWeight::BOLD))
                             .child(SharedString::from(entry.display_name.clone())),
                     )
                     // 自動タグがオンのフォルダの印（§6.3）
@@ -1486,7 +1670,7 @@ impl Workspace {
                         .child(self.render_tags(entry, &theme))
                         .child(
                             div()
-                                .w(px(SIZE_WIDTH))
+                                .w(px(self.ui.columns.size))
                                 .flex_shrink_0()
                                 .flex()
                                 .justify_end()
@@ -1495,7 +1679,7 @@ impl Workspace {
                         )
                         .child(
                             div()
-                                .w(px(DATE_WIDTH))
+                                .w(px(self.ui.columns.date))
                                 .flex_shrink_0()
                                 .pl_4()
                                 .text_color(muted)
@@ -1518,7 +1702,7 @@ impl Workspace {
 
     fn render_tags(&self, entry: &Entry, theme: &Theme) -> impl IntoElement {
         let mut cell = div()
-            .w(px(self.tags_width()))
+            .w(px(self.ui.columns.tags))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1649,6 +1833,16 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CopyFiles, _, cx| this.copy_files(cx)))
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::toggle_preview))
+            .on_action(cx.listener(Self::toggle_hidden))
+            .on_mouse_move(cx.listener(Self::on_drag_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_drag(cx)),
+            )
             .on_action(cx.listener(|this, _: &ViewList, _, cx| {
                 this.set_view_mode(crate::icon_view::ViewMode::List, cx)
             }))
@@ -1683,7 +1877,7 @@ impl Render for Workspace {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .when(!icons, |d| d.child(self.render_header(&theme)))
+                            .when(!icons, |d| d.child(self.render_header(&theme, cx)))
                             .child(list),
                     )
                     .when_some(self.render_preview_pane(&theme, cx), |d, pane| {
