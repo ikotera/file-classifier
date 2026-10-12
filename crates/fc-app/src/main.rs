@@ -5,6 +5,7 @@
 mod assets;
 mod context_menu;
 mod dialog;
+mod file_icons;
 mod icon_view;
 mod index_view;
 mod preview_pane;

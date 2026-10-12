@@ -159,8 +159,9 @@ pub struct Workspace {
     pub(crate) registry: Registry,
     /// 右ペインに表示しているフォルダ。
     pub(crate) current: PathBuf,
-    back: Vec<PathBuf>,
-    forward: Vec<PathBuf>,
+    /// 戻る・進むの履歴。フォルダとタグの一覧（仮想フォルダ）を同じように扱う（R-034）。
+    back: Vec<Place>,
+    forward: Vec<Place>,
     pub(crate) tree: Tree,
     /// 読み込みの世代。古い読み込み結果を捨てるために使う。
     pub(crate) generation: u64,
@@ -203,6 +204,15 @@ pub struct Workspace {
     alias_conflicts_seen: usize,
     /// タグの索引（R-033）。
     pub(crate) idx: crate::index_view::IndexState,
+    /// Finder と同じアイコン（R-036）。
+    pub(crate) icons: crate::file_icons::IconCache,
+}
+
+/// 右ペインに表示している場所（R-034。タグの一覧は仮想フォルダとして履歴に入る）。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Place {
+    Folder(PathBuf),
+    Tag(TagName),
 }
 
 /// 幅を変えられる列（R-022）。名前の列は残りの幅を使う。
@@ -317,6 +327,7 @@ impl Workspace {
             aliases: Default::default(),
             alias_conflicts_seen: 0,
             idx: Default::default(),
+            icons: Default::default(),
         };
         window.set_rem_size(px(this.ui.appearance.font_size));
         this.load(start, cx);
@@ -458,31 +469,57 @@ impl Workspace {
         .detach();
     }
 
-    pub(crate) fn navigate(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        if dir == self.current {
+    /// 今表示している場所（タグの一覧ならそのタグ、それ以外は表示中のフォルダ）。
+    fn current_place(&self) -> Place {
+        match self.search.as_ref().and_then(|s| s.tag.clone()) {
+            Some(tag) => Place::Tag(tag),
+            None => Place::Folder(self.current.clone()),
+        }
+    }
+
+    /// 場所を開き、今の場所を戻る履歴に積む（進む履歴は消す）。
+    fn open_place(&mut self, place: Place, cx: &mut Context<Self>) {
+        let here = self.current_place();
+        if place == here {
             return;
         }
         // 表示中のフォルダを切り替える前に、そのフォルダの選択を記憶する
         self.remember_selection();
-        self.back
-            .push(std::mem::replace(&mut self.current, dir.clone()));
+        self.back.push(here);
         self.forward.clear();
-        self.load(dir, cx);
+        self.show_place(place, cx);
+    }
+
+    /// 履歴に積まずに場所を表示する。
+    fn show_place(&mut self, place: Place, cx: &mut Context<Self>) {
+        match place {
+            Place::Folder(dir) => self.load(dir, cx),
+            Place::Tag(tag) => self.show_tag(tag, None, cx),
+        }
+    }
+
+    pub(crate) fn navigate(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.open_place(Place::Folder(dir), cx);
+    }
+
+    /// 左ペインのタグ（仮想フォルダ）を開く（R-033・R-034）。
+    pub(crate) fn open_tag(&mut self, tag: TagName, cx: &mut Context<Self>) {
+        self.open_place(Place::Tag(tag), cx);
     }
 
     fn go_back(&mut self, _: &GoBack, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dir) = self.back.pop() {
+        if let Some(place) = self.back.pop() {
             self.remember_selection();
-            self.forward.push(self.current.clone());
-            self.load(dir, cx);
+            self.forward.push(self.current_place());
+            self.show_place(place, cx);
         }
     }
 
     fn go_forward(&mut self, _: &GoForward, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dir) = self.forward.pop() {
+        if let Some(place) = self.forward.pop() {
             self.remember_selection();
-            self.back.push(self.current.clone());
-            self.load(dir, cx);
+            self.back.push(self.current_place());
+            self.show_place(place, cx);
         }
     }
 
@@ -1633,6 +1670,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// フォルダ名の太字を切り替える（R-035）。
+    pub(crate) fn toggle_bold_folders(&mut self, cx: &mut Context<Self>) {
+        self.ui.appearance.bold_folders = !self.ui.appearance.bold_folders;
+        self.save_ui();
+        cx.notify();
+    }
+
     /// フォントのファミリーを変える。`None` ならシステム標準（R-026）。
     pub(crate) fn set_font_family(&mut self, family: Option<String>, cx: &mut Context<Self>) {
         self.ui.appearance.font_family = family;
@@ -1716,30 +1760,23 @@ impl Workspace {
                                     }))
                             }),
                     )
+                    // Finder と同じアイコン（R-036）。自動タグのフォルダはタグ色の印を重ねる（R-037）
+                    .child(div().mr_1().child(crate::file_icons::icon_element(
+                        self.file_icon(entry, crate::file_icons::SMALL_ICON_PX, cx),
+                        gpui::rems(1.0),
+                        self.auto_tag_badge(entry, false),
+                    )))
                     .child(
                         div()
                             .truncate()
                             // 検索結果では名前を優先して表示し、後ろの場所の表示を切り詰める
                             .when(searching, |d| d.flex_shrink_0().max_w(gpui::relative(0.6)))
                             // フォルダは太字（R-025）
-                            .when(entry.is_dir(), |d| d.font_weight(gpui::FontWeight::BOLD))
+                            .when(entry.is_dir() && self.ui.appearance.bold_folders, |d| {
+                                d.font_weight(gpui::FontWeight::BOLD)
+                            })
                             .child(SharedString::from(entry.display_name.clone())),
                     )
-                    // 自動タグがオンのフォルダの印（§6.3）
-                    .when(entry.auto_tag, |d| {
-                        d.child(
-                            div()
-                                .ml_1()
-                                .px_1()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(muted)
-                                .text_xs()
-                                .text_color(muted)
-                                .flex_shrink_0()
-                                .child("自動"),
-                        )
-                    })
                     // 検索結果では、検索範囲からの場所を添える
                     .when_some(
                         search_location(entry, self.search.as_ref(), &self.registry.locations),

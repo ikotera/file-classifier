@@ -1,7 +1,7 @@
 //! アイコン表示（R-020）。一覧表示（⌘1）とアイコン表示（⌘2）を切り替える。
 //!
-//! - 画像・動画・PDF などは Quick Look のサムネイルを表示する。表示中のセルの分だけを、まとめて作る。
-//! - フォルダは 📁、サムネイルが作れない物は 📄 を表示する。
+//! - 画像・動画・PDF は Quick Look のサムネイルを表示する。表示中のセルの分だけを、まとめて作る。
+//! - それ以外とフォルダ、サムネイルが作れない物は Finder と同じアイコンを表示する（R-036）。
 //! - 選択・右クリックメニュー・ショートカットなどの操作は一覧表示と同じ。↑↓ は1行（列数ぶん）、←→ は1つ動く。
 
 use std::collections::HashMap;
@@ -26,6 +26,18 @@ const THUMB_REMS: f32 = 6.0;
 const THUMB_PX: u32 = 256;
 /// 1回にまとめて作るサムネイルの数。
 const THUMB_BATCH: usize = 40;
+
+/// サムネイル（中身の縮小画像）で表示する拡張子（画像・動画・PDF。R-020）。それ以外は Finder のアイコン。
+const THUMBNAIL_EXTS: [&str; 23] = [
+    "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "svg", "dng", "cr2",
+    "cr3", "nef", "arw", "raf", "pdf", "mov", "mp4", "m4v", "avi", "mkv",
+];
+
+fn has_thumbnail(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| {
+        THUMBNAIL_EXTS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
+    })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ViewMode {
@@ -74,12 +86,14 @@ impl Workspace {
                 let mut row = div().flex().w_full().h(gpui::rems(CELL_HEIGHT_REMS)).px_2();
                 for ix in r * cols..((r + 1) * cols).min(self.tree.len()) {
                     let entry = self.tree.rows[ix].entry.clone();
-                    if !entry.is_dir() && !self.thumbs.map.contains_key(&entry.path) {
+                    if !entry.is_dir()
+                        && has_thumbnail(&entry.path)
+                        && !self.thumbs.map.contains_key(&entry.path)
+                    {
                         wanted.push(entry.path.clone());
                     }
                     let selected = self.tree.is_selected(ix);
                     let picture = match (entry.is_dir(), self.thumbs.map.get(&entry.path)) {
-                        (true, _) => div().text_3xl().child("📁").into_any_element(),
                         // 白地のサムネイル（PDF・テキスト）が背景に溶けないよう、薄い枠を付ける
                         (false, Some(Thumb::Ready(png))) => div()
                             .border_1()
@@ -91,11 +105,13 @@ impl Workspace {
                                     .object_fit(ObjectFit::Contain),
                             )
                             .into_any_element(),
-                        _ => div()
-                            .text_3xl()
-                            .text_color(theme.fg_muted)
-                            .child("📄")
-                            .into_any_element(),
+                        // フォルダと、サムネイルが無い物は Finder と同じアイコン（R-036）。
+                        // 自動タグのフォルダはタグ名入りの札を重ねる（R-037）
+                        _ => crate::file_icons::icon_element(
+                            self.file_icon(&entry, crate::file_icons::LARGE_ICON_PX, cx),
+                            gpui::rems(THUMB_REMS),
+                            self.auto_tag_badge(&entry, true),
+                        ),
                     };
                     let mut tags = div().flex().justify_center().gap_0p5().overflow_hidden();
                     for t in entry.tags.iter().take(2) {

@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod finder_ext;
+pub mod icons;
 
 use std::io;
 use std::path::Path;
@@ -138,6 +139,46 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
     pasteboard.writeObjects(&NSArray::from_retained_slice(&[item]))
 }
 
+/// 新しいサムネイルがこの時間出てこなければ、`qlmanage` が止まったとみなす。
+const QL_IDLE: std::time::Duration = std::time::Duration::from_secs(3);
+/// `qlmanage` の待ち時間の上限。
+const QL_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `qlmanage` を動かし、`expected` の PNG が揃うか、止まったとみなすまで待つ。入力はつなげない。
+///
+/// `qlmanage` は、Quick Look が扱えないファイル（中身が空・壊れている物など）があると、そこで止まったまま
+/// 終了しない。終了を待ち続けるとアプリの処理が止まり、アプリの終了後もプロセスが残り続けるため、
+/// 揃った時点、新しい PNG が [`QL_IDLE`] 出てこない時点、または [`QL_MAX`] で強制終了し、作れた分を使う。
+fn run_quicklook(cmd: &mut Command, expected: &[std::path::PathBuf]) -> io::Result<()> {
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let started = std::time::Instant::now();
+    let mut last_progress = started;
+    let mut done = 0;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        let now_done = expected.iter().filter(|p| p.is_file()).count();
+        if now_done > done {
+            done = now_done;
+            last_progress = std::time::Instant::now();
+        }
+        if done == expected.len() || last_progress.elapsed() > QL_IDLE || started.elapsed() > QL_MAX
+        {
+            // 書き込み途中の PNG を切らないよう、少しだけ待ってから止める
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
 /// Quick Look のサムネイル（PNG）を作り、そのパスを返す（R-007）。`qlmanage -t` を使う。
 /// 同じファイル（パス・サイズ・変更日が同じ）なら `cache_dir` に作った物を使い回す。
 pub fn quicklook_thumbnail(
@@ -160,18 +201,17 @@ pub fn quicklook_thumbnail(
         return Ok(png);
     }
     std::fs::create_dir_all(&out_dir)?;
-    let status = Command::new("/usr/bin/qlmanage")
-        .arg("-t")
+    let mut cmd = Command::new("/usr/bin/qlmanage");
+    cmd.arg("-t")
         .arg("-s")
         .arg(max_px.to_string())
         .arg("-o")
         .arg(&out_dir)
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-    // qlmanage は作れなくても終了コード 0 を返すことがあるため、ファイルの有無で判断する
-    if status.success() && png.is_file() {
+        .arg(path);
+    run_quicklook(&mut cmd, std::slice::from_ref(&png))?;
+    // qlmanage は作れなくても終了コード 0 を返すことがあり、作り終えても終了しないこともあるため、
+    // ファイルの有無で判断する
+    if png.is_file() {
         Ok(png)
     } else {
         Err(io::Error::other("この種類のファイルはプレビューできません"))
@@ -236,16 +276,23 @@ pub fn quicklook_thumbnails(
         if std::fs::create_dir_all(&out).is_err() {
             break;
         }
-        let _ = Command::new("/usr/bin/qlmanage")
-            .arg("-t")
+        let mut cmd = Command::new("/usr/bin/qlmanage");
+        cmd.arg("-t")
             .arg("-s")
             .arg(max_px.to_string())
             .arg("-o")
             .arg(&out)
-            .args(batch.iter().map(|&i| &paths[i]))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+            .args(batch.iter().map(|&i| &paths[i]));
+        let expected: Vec<std::path::PathBuf> = batch
+            .iter()
+            .filter_map(|&i| paths[i].file_name())
+            .map(|n| {
+                let mut name = n.to_os_string();
+                name.push(".png");
+                out.join(name)
+            })
+            .collect();
+        let _ = run_quicklook(&mut cmd, &expected);
         for &i in &batch {
             let (Some(name), Some(target)) = (paths[i].file_name(), &targets[i]) else {
                 continue;
@@ -336,6 +383,21 @@ mod tests {
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let found = spotlight_search(&home, "kMDItemFSName == '*.txt'", 3).unwrap();
         assert!(found.len() <= 3);
+    }
+
+    #[test]
+    fn broken_file_does_not_hang() {
+        // 中身が空の PDF では qlmanage が終了しない。止まったとみなして打ち切り、他の物は作る
+        let base = std::env::temp_dir().join(format!("fc-qlhang-test-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let files = [base.join("空.pdf"), base.join("ok.txt")];
+        std::fs::write(&files[0], "").unwrap();
+        std::fs::write(&files[1], "hello").unwrap();
+        let started = std::time::Instant::now();
+        let thumbs = quicklook_thumbnails(&files, 128, &base.join("cache"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(thumbs[1].is_some());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

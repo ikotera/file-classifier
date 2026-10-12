@@ -34,6 +34,8 @@ pub struct Appearance {
     pub font_family: Option<String>,
     /// 文字の基準の大きさ（ピクセル）。行の高さなども、これに比例して変わる。
     pub font_size: f32,
+    /// フォルダ名を太字にするか（R-025・R-035）。
+    pub bold_folders: bool,
 }
 
 /// 文字の大きさの範囲（ピクセル）。
@@ -44,6 +46,7 @@ impl Default for Appearance {
         Self {
             font_family: None,
             font_size: 16.0,
+            bold_folders: true,
         }
     }
 }

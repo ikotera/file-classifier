@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::Theme;
-use crate::workspace::{Dialog, KeySlot, ROW_REMS, Workspace, shortcut_label, tag_chip};
+use crate::workspace::{Dialog, KeySlot, ROW_REMS, Workspace, shortcut_label};
 
 pub(crate) const SIDEBAR_WIDTH: f32 = 230.0;
 
@@ -88,7 +88,16 @@ impl Workspace {
                         .cursor_pointer()
                         .when(active, |d| d.bg(theme.selection_unfocused))
                         .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
-                        .child(div().flex_shrink_0().child("📁"))
+                        .child(crate::file_icons::icon_element(
+                            self.icon_for_path(
+                                &path,
+                                fc_core::listing::EntryKind::Dir,
+                                crate::file_icons::SMALL_ICON_PX,
+                                cx,
+                            ),
+                            gpui::rems(1.0),
+                            None,
+                        ))
                         .child(
                             div()
                                 .flex_1()
@@ -144,13 +153,18 @@ impl Workspace {
                 .conflicts()
                 .iter()
                 .any(|(tag, _)| *tag == t.name);
-            let label = self
-                .vocab
-                .get(&t.name)
-                .and_then(|i| i.label.clone())
-                .or_else(|| self.aliases.label(&t.name).map(str::to_owned))
-                .map(|l| if conflict { format!("⚠ {l}") } else { l })
-                .or_else(|| conflict.then(|| "⚠ フォルダ名が複数".to_owned()));
+            // 表示名は、タグに結び付いたフォルダ名（例: work{wk} なら work）。無ければ語彙の label、それも無ければタグ名
+            let alias = self
+                .aliases
+                .label(&t.name)
+                .map(str::to_owned)
+                .or_else(|| self.vocab.get(&t.name).and_then(|i| i.label.clone()));
+            let name = alias.clone().unwrap_or_else(|| t.name.to_string());
+            let name = if conflict {
+                format!("⚠ {name}")
+            } else {
+                name
+            };
             pane = pane.child(
                 div()
                     .id(("tag", ix))
@@ -165,15 +179,30 @@ impl Workspace {
                     .cursor_pointer()
                     .when(showing, |d| d.bg(theme.selection_unfocused))
                     .when(!showing, |d| d.hover(|s| s.bg(theme.hover)))
-                    .child(tag_chip(&t.name, &self.vocab, theme))
+                    // タグは仮想フォルダとして、Finder のスマートフォルダのアイコンで示す（R-039）
+                    .child(crate::file_icons::icon_element(
+                        self.smart_folder_icon(cx),
+                        gpui::rems(1.0),
+                        None,
+                    ))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.fg_muted)
-                            .child(label.unwrap_or_default()),
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().truncate().text_color(theme.fg).child(name))
+                            // 別名で表示しているときは、どのタグかを小さく添える
+                            .when(alias.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(theme.fg_muted)
+                                        .child(t.name.to_string()),
+                                )
+                            }),
                     )
                     .child(self.key_badge(KeySlot::TagAdd(ix), &t.add_key, theme, cx))
                     .child(
@@ -209,7 +238,7 @@ impl Workspace {
                     // 左クリックでそのタグの項目を索引から一覧し、右クリックで選択項目に付与する（R-033）
                     .on_click(cx.listener(move |this, _, window, cx| {
                         window.focus(&this.focus);
-                        this.show_tag(show.clone(), None, cx);
+                        this.open_tag(show.clone(), cx);
                     }))
                     .on_mouse_down(
                         gpui::MouseButton::Right,
@@ -251,6 +280,16 @@ impl Workspace {
                     .cursor_pointer()
                     .when(active, |d| d.bg(theme.selection_unfocused))
                     .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
+                    .child(crate::file_icons::icon_element(
+                        self.icon_for_path(
+                            &path,
+                            fc_core::listing::EntryKind::Dir,
+                            crate::file_icons::SMALL_ICON_PX,
+                            cx,
+                        ),
+                        gpui::rems(1.0),
+                        None,
+                    ))
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .when(removable, |d| {
                         d.child(remove_button(("unregister-location", ix), theme).on_click(

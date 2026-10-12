@@ -294,6 +294,32 @@ impl Workspace {
                             .child("（11〜24、標準 16）"),
                     ),
             )
+            .child(
+                div()
+                    .id("bold-folders")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .size(px(16.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(theme.border)
+                            .when(a.bold_folders, |d| {
+                                d.bg(theme.selection).text_color(theme.selection_fg)
+                            })
+                            .text_xs()
+                            .child(if a.bold_folders { "✓" } else { "" }),
+                    )
+                    .child("フォルダ名を太字にする")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_bold_folders(cx))),
+            )
             .child(div().text_sm().child("ファミリー"))
             .child(list)
             .child(
