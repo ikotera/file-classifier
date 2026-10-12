@@ -23,6 +23,8 @@ pub struct UiState {
     /// 左ペインとプレビューペインの幅（ピクセル。R-047）。
     pub sidebar_width: f32,
     pub preview_width: f32,
+    /// アイコン表示のアイコンの大きさ（rem。R-058）。
+    pub icon_size: f32,
     /// 開いているフォルダ（右ペインのツリー）。
     pub expanded: HashSet<PathBuf>,
     /// 隠し項目を表示するか。
@@ -99,6 +101,7 @@ impl Default for UiState {
             sort: Sort::default(),
             sidebar_width: 230.0,
             preview_width: 320.0,
+            icon_size: crate::icon_view::ICON_SIZE_DEFAULT,
             expanded: HashSet::new(),
             show_hidden: false,
             selections: HashMap::new(),

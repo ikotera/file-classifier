@@ -84,3 +84,12 @@ impl Render for ColumnDrag {
 pub(crate) fn toolbar_icon(path: &'static str, color: gpui::Hsla) -> impl IntoElement {
     svg().path(path).size(px(17.0)).text_color(color)
 }
+
+/// 大きさを指定したアイコン（ピクセル）。
+pub(crate) fn toolbar_icon_sized(
+    path: &'static str,
+    color: gpui::Hsla,
+    size: f32,
+) -> impl IntoElement {
+    svg().path(path).size(px(size)).text_color(color)
+}

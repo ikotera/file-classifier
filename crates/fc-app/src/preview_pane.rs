@@ -53,6 +53,7 @@ impl Workspace {
     ) {
         self.show_preview = !self.show_preview;
         if !self.show_preview {
+            self.release_preview_image();
             self.preview = None;
         }
         self.update_preview(cx);
@@ -70,6 +71,7 @@ impl Workspace {
             .and_then(|c| self.tree.rows.get(c))
             .map(|r| r.entry.clone())
         else {
+            self.release_preview_image();
             self.preview = None;
             cx.notify();
             return;
@@ -83,6 +85,8 @@ impl Workspace {
         }
         self.preview_generation += 1;
         let generation = self.preview_generation;
+        // 前のプレビューの画像はメモリから外す（大きな画像をそのまま読むため）
+        self.release_preview_image();
         self.preview = Some(PreviewState {
             entry: entry.clone(),
             content: PreviewContent::Loading,
@@ -193,7 +197,19 @@ impl Workspace {
     pub(crate) fn clear_sizes(&mut self) {
         self.size_cancel.store(true, Ordering::Relaxed);
         self.sizes.clear();
+        self.release_preview_image();
         self.preview = None;
+    }
+
+    /// プレビュー中の画像を、次の描画で GPUI のキャッシュから外す。
+    fn release_preview_image(&mut self) {
+        if let Some(PreviewState {
+            content: PreviewContent::Image(path),
+            ..
+        }) = &self.preview
+        {
+            self.released_images.push(path.clone());
+        }
     }
 
     /// サイズ列の表示。フォルダは数え終わった物だけ表示する。

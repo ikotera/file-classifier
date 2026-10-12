@@ -20,8 +20,6 @@ use crate::workspace::Workspace;
 
 /// 一覧・左ペイン用のアイコンの大きさ（ピクセル。表示は 1rem 前後なので、文字を大きくしても粗くならない大きさ）。
 pub(crate) const SMALL_ICON_PX: u32 = 64;
-/// アイコン表示用の大きさ。
-pub(crate) const LARGE_ICON_PX: u32 = 256;
 /// 1回に作るアイコンの数（作り終えるたびに画面へ戻る）。
 const BATCH: usize = 8;
 
@@ -126,7 +124,8 @@ pub(crate) fn icon_element(
                 .absolute()
                 .right(rems(-0.1))
                 .bottom(rems(-0.05))
-                .size(size * 0.5)
+                // 大きなアイコンでも印は小さく保つ
+                .size(if size.0 > 2.0 { rems(0.9) } else { size * 0.5 })
                 .rounded_full()
                 .border_1()
                 .border_color(gpui::white())

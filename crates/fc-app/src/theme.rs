@@ -19,6 +19,8 @@ pub struct Theme {
     pub popover_bg: Hsla,
     /// ツールバーの押されている（選ばれている）ボタンの背景。
     pub button_active: Hsla,
+    /// ツールバーのボタンと検索欄の背景。
+    pub button_bg: Hsla,
 }
 
 impl Theme {
@@ -44,6 +46,7 @@ impl Theme {
             selection_unfocused: rgb(0x48484a).into(),
             popover_bg: rgb(0x323234).into(),
             button_active: rgb(0x48484a).into(),
+            button_bg: rgb(0x2f2f31).into(),
         }
     }
 
@@ -61,7 +64,8 @@ impl Theme {
             selection_fg: rgb(0xffffff).into(),
             selection_unfocused: rgb(0xdcdcde).into(),
             popover_bg: rgb(0xffffff).into(),
-            button_active: rgb(0xdcdcde).into(),
+            button_active: rgb(0xe3e3e6).into(),
+            button_bg: rgb(0xffffff).into(),
         }
     }
 }

@@ -5,6 +5,7 @@
 //! 自動タグのフォルダ（名前{tg}）を選んでいるときは、範囲を選んだタグの継承も出す（R-027・R-043〜R-046）。
 //! 選択項目のタグの除去（全て・個別。R-053）と、zip・rar の圧縮、解凍、相互変換も出す（R-019）。
 //! 一覧のタグの札を右クリックしたときは、そのタグの除去だけを出す（R-052）。
+//! 見た目は Finder に合わせ、「▸」の付いた項目はマウスを載せると右側にサブメニューを開く（R-056）。
 
 use std::path::PathBuf;
 
@@ -26,6 +27,29 @@ pub(crate) struct ContextMenu {
     /// 開いた位置（ウィンドウ座標）。
     pub position: Point<Pixels>,
     pub page: MenuPage,
+    /// 開いているサブメニュー（R-056）。
+    submenu: Option<Submenu>,
+}
+
+/// サブメニューの種類。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubKind {
+    /// 「このアプリケーションで開く」のアプリ一覧。
+    OpenWith,
+    /// 「タグを除去」: 選択項目に付いているタグの一覧（R-053）。
+    RemoveTag,
+}
+
+struct Submenu {
+    kind: SubKind,
+    /// 親の項目の上端（メニューの上端から）。
+    top: f32,
+    items: SubItems,
+}
+
+enum SubItems {
+    Apps(Vec<AppInfo>),
+    Tags(Vec<TagName>),
 }
 
 /// 圧縮・解凍・変換の種類（R-019）。
@@ -48,10 +72,6 @@ impl ArchiveOp {
 
 pub(crate) enum MenuPage {
     Main,
-    /// 「このアプリケーションで開く」のアプリ一覧。
-    OpenWith(Vec<AppInfo>),
-    /// 「タグを除去」: 選択項目に付いているタグの一覧（R-053）。
-    RemoveTag(Vec<TagName>),
     /// 一覧のタグの札を右クリックしたとき（R-052）。
     Chip(TagName),
 }
@@ -76,6 +96,7 @@ impl Workspace {
         self.context_menu = Some(ContextMenu {
             position,
             page: MenuPage::Main,
+            submenu: None,
         });
         cx.notify();
     }
@@ -196,18 +217,6 @@ impl Workspace {
         }
     }
 
-    fn show_open_with(&mut self, cx: &mut Context<Self>) {
-        // 先頭のファイルを開けるアプリを候補にする
-        let Some(first) = self.tree.selection().into_iter().find(|e| !e.is_dir()) else {
-            return;
-        };
-        let apps = fc_mac::apps_for(&first.path);
-        if let Some(menu) = &mut self.context_menu {
-            menu.page = MenuPage::OpenWith(apps);
-            cx.notify();
-        }
-    }
-
     fn open_with(&mut self, app: PathBuf, cx: &mut Context<Self>) {
         let files: Vec<PathBuf> = self
             .tree
@@ -221,323 +230,338 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn render_context_menu(
-        &self,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let menu = self.context_menu.as_ref()?;
+    /// サブメニューを開く（項目にマウスを載せたとき・クリックしたとき）。`top` は項目の上端（メニュー内）。
+    fn open_submenu(&mut self, kind: SubKind, top: f32, cx: &mut Context<Self>) {
+        let Some(menu) = &mut self.context_menu else {
+            return;
+        };
+        if menu.submenu.as_ref().is_some_and(|s| s.kind == kind) {
+            return;
+        }
+        let items = match kind {
+            SubKind::OpenWith => {
+                // 先頭のファイルを開けるアプリを候補にする
+                let first = self.tree.selection().into_iter().find(|e| !e.is_dir());
+                let apps = first.map(|f| fc_mac::apps_for(&f.path)).unwrap_or_default();
+                SubItems::Apps(apps)
+            }
+            SubKind::RemoveTag => SubItems::Tags(self.selection_tags()),
+        };
+        if let Some(menu) = &mut self.context_menu {
+            menu.submenu = Some(Submenu { kind, top, items });
+        }
+        cx.notify();
+    }
+
+    fn close_submenu(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.context_menu
+            && menu.submenu.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    /// メニューの項目の一覧。
+    fn menu_entries(&self, page: &MenuPage) -> Vec<MenuEntry> {
         let selection = self.tree.selection();
-        let has_files = selection.iter().any(|e| !e.is_dir());
         let count = selection.len();
-        let dirs: Vec<_> = selection.iter().filter(|e| e.is_dir()).collect();
-        let any_auto = dirs.iter().any(|e| e.auto_tag);
+        let any = count > 0;
+        let n = if count > 1 {
+            format!("（{count} 項目）")
+        } else {
+            String::new()
+        };
+        let mut v = Vec::new();
+        if let MenuPage::Chip(tag) = page {
+            let label = format!("タグ「{}」を除去{n}", self.tag_display(tag));
+            let t = tag.clone();
+            v.push(MenuEntry::run(label, "", true, move |this, w, cx| {
+                this.remove_tags(vec![t.clone()], w, cx)
+            }));
+            return v;
+        }
+        let has_files = selection.iter().any(|e| !e.is_dir());
+        let any_auto = selection.iter().any(|e| e.is_dir() && e.auto_tag);
         let tags = self.selection_tags();
         // 選択が全てアーカイブなら解凍と変換を出す
         let formats: Vec<Option<Format>> = selection
             .iter()
-            .map(|e| {
-                if e.is_dir() {
-                    None
-                } else {
-                    Format::of(&e.path)
-                }
-            })
+            .map(|e| (!e.is_dir()).then(|| Format::of(&e.path)).flatten())
             .collect();
-        let all_archives = count > 0 && formats.iter().all(Option::is_some);
+        let all_archives = any && formats.iter().all(Option::is_some);
         let all_zip = all_archives && formats.iter().all(|f| *f == Some(Format::Zip));
         let all_rar = all_archives && formats.iter().all(|f| *f == Some(Format::Rar));
 
-        let item = |id: ElementId, label: String, shortcut: &'static str, enabled: bool| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_4()
-                .px_3()
-                .h(px(24.0))
-                .rounded_sm()
-                .text_sm()
-                .text_color(if enabled { theme.fg } else { theme.fg_muted })
-                .when(enabled, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| s.bg(theme.selection).text_color(theme.selection_fg))
-                })
-                .child(label)
-                .child(div().text_xs().text_color(theme.fg_muted).child(shortcut))
-        };
-        let separator = || div().my_1().h(px(1.0)).bg(theme.border);
-        // 項目の処理を実行してメニューを閉じる
-        macro_rules! act {
-            ($body:expr) => {
-                cx.listener(
-                    move |this: &mut Workspace,
-                          _,
-                          window: &mut Window,
-                          cx: &mut Context<Workspace>| {
-                        this.close_context_menu(cx);
-                        #[allow(clippy::redundant_closure_call)]
-                        ($body)(this, window, cx);
-                    },
-                )
-            };
+        v.push(MenuEntry::run(
+            format!("開く{n}"),
+            "⌘↓",
+            any,
+            |this, _, cx| {
+                let sel = this.tree.selection();
+                this.open_entries(sel, cx);
+            },
+        ));
+        v.push(MenuEntry::sub(
+            "このアプリケーションで開く",
+            has_files,
+            SubKind::OpenWith,
+        ));
+        v.push(MenuEntry::Separator);
+        v.push(MenuEntry::run(
+            format!("コピー{n}"),
+            "⌘C",
+            any,
+            |this, _, cx| this.copy_files(cx),
+        ));
+        v.push(MenuEntry::run(
+            format!("ゴミ箱に入れる{n}"),
+            "⌘⌫",
+            any,
+            |this, w, cx| this.trash(&Trash, w, cx),
+        ));
+        v.push(MenuEntry::Separator);
+        v.push(MenuEntry::run(
+            "名前を変更",
+            "↩",
+            count == 1,
+            |this, w, cx| this.start_rename(&StartRename, w, cx),
+        ));
+        v.push(MenuEntry::Separator);
+        let all = tags.clone();
+        v.push(MenuEntry::run(
+            "すべてのタグを除去",
+            "",
+            !tags.is_empty(),
+            move |this, w, cx| this.remove_tags(all.clone(), w, cx),
+        ));
+        v.push(MenuEntry::sub(
+            "タグを除去",
+            !tags.is_empty(),
+            SubKind::RemoveTag,
+        ));
+        if any_auto {
+            v.push(MenuEntry::Separator);
+            for scope in [
+                InheritScope::Files,
+                InheritScope::Subfolders,
+                InheritScope::AllSubfolders,
+                InheritScope::Everything,
+            ] {
+                v.push(MenuEntry::run(
+                    scope.label(),
+                    "",
+                    true,
+                    move |this, w, cx| this.inherit_tag(scope, w, cx),
+                ));
+            }
         }
+        v.push(MenuEntry::Separator);
+        v.push(MenuEntry::run("zip に圧縮", "", any, |this, w, cx| {
+            this.archive_op(ArchiveOp::Compress(Format::Zip), w, cx)
+        }));
+        v.push(MenuEntry::run("rar に圧縮", "", any, |this, w, cx| {
+            this.archive_op(ArchiveOp::Compress(Format::Rar), w, cx)
+        }));
+        if all_archives {
+            v.push(MenuEntry::run("解凍", "", true, |this, w, cx| {
+                this.archive_op(ArchiveOp::Extract, w, cx)
+            }));
+        }
+        if all_zip {
+            v.push(MenuEntry::run("rar に変換", "", true, |this, w, cx| {
+                this.archive_op(ArchiveOp::Convert(Format::Rar), w, cx)
+            }));
+        }
+        if all_rar {
+            v.push(MenuEntry::run("zip に変換", "", true, |this, w, cx| {
+                this.archive_op(ArchiveOp::Convert(Format::Zip), w, cx)
+            }));
+        }
+        v.push(MenuEntry::Separator);
+        v.push(MenuEntry::run(
+            "名前をコピー",
+            "",
+            any,
+            |this, _, cx| {
+                let text = finder_ext::names_text(&this.selected_paths());
+                this.copy_text(text, "名前", cx);
+            },
+        ));
+        v.push(MenuEntry::run(
+            "パスをコピー",
+            "",
+            any,
+            |this, _, cx| {
+                let text = finder_ext::paths_text(&this.selected_paths());
+                this.copy_text(text, "パス", cx);
+            },
+        ));
+        v.push(MenuEntry::run("名前で検索", "", any, |this, _, cx| {
+            this.search_names(cx)
+        }));
+        v
+    }
 
-        let mut panel = div()
-            .id("context-menu")
-            .occlude()
-            .min_w(px(240.0))
-            .p_1()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar_bg)
-            .shadow_lg()
-            .max_h(px(440.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col();
-        match &menu.page {
-            MenuPage::Main => {
-                let n = if count > 1 {
-                    format!("（{count} 項目）")
-                } else {
-                    String::new()
-                };
-                panel = panel
-                    .child(
-                        item("open".into(), format!("開く{n}"), "⌘↓", count > 0).on_click(act!(
-                            |this: &mut Workspace, _w: &mut Window, cx: &mut Context<Workspace>| {
-                                let sel = this.tree.selection();
-                                this.open_entries(sel, cx);
-                            }
-                        )),
-                    )
-                    .child(
-                        item(
-                            "open-with".into(),
-                            "このアプリケーションで開く ▸".into(),
-                            "",
-                            has_files,
-                        )
-                        .when(has_files, |d| {
-                            d.on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.show_open_with(cx);
-                            }))
-                        }),
-                    )
-                    .child(separator())
-                    .child(
-                        item("copy".into(), format!("コピー{n}"), "⌘C", count > 0).on_click(act!(
-                            |this: &mut Workspace, _w: &mut Window, cx: &mut Context<Workspace>| {
-                                this.copy_files(cx)
-                            }
-                        )),
-                    )
-                    .child(
-                        item(
-                            "trash".into(),
-                            format!("ゴミ箱に入れる{n}"),
-                            "⌘⌫",
-                            count > 0,
-                        )
-                        .on_click(act!(
-                            |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                                this.trash(&Trash, w, cx)
-                            }
-                        )),
-                    )
-                    .child(separator())
-                    .child(
-                        item("rename".into(), "名前を変更".into(), "↩", count == 1).on_click(act!(
-                            |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                                this.start_rename(&StartRename, w, cx)
-                            }
-                        )),
-                    )
-                    .child(separator())
-                    .child(
-                        item("remove-all-tags".into(), "すべてのタグを除去".into(), "", !tags.is_empty())
-                            .when(!tags.is_empty(), |d| {
-                                let all = tags.clone();
-                                d.on_click(act!(
-                                    |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                                        this.remove_tags(all.clone(), w, cx)
-                                    }
-                                ))
-                            }),
-                    )
-                    .child(
-                        item("remove-tag".into(), "タグを除去 ▸".into(), "", !tags.is_empty())
-                            .when(!tags.is_empty(), |d| {
-                                let list = tags.clone();
-                                d.on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(menu) = &mut this.context_menu {
-                                        menu.page = MenuPage::RemoveTag(list.clone());
-                                        cx.notify();
+    pub(crate) fn render_context_menu(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        let theme = *theme;
+        let entries = self.menu_entries(&menu.page);
+        let viewport = window.viewport_size();
+        let (win_w, win_h) = (f32::from(viewport.width), f32::from(viewport.height));
+        // メニューの高さを項目から求め、ウィンドウに収まる位置に置く（サブメニューの位置もここから決める）
+        let height = entries.iter().map(MenuEntry::height).sum::<f32>() + INSET * 2.0;
+        let x = f32::from(menu.position.x)
+            .min(win_w - MENU_WIDTH - MARGIN)
+            .max(MARGIN);
+        let y = if f32::from(menu.position.y) + height > win_h - MARGIN {
+            (win_h - height - MARGIN).max(MARGIN)
+        } else {
+            f32::from(menu.position.y)
+        };
+        let open_sub = menu.submenu.as_ref().map(|s| s.kind);
+
+        let mut panel = menu_panel(&theme).w(px(MENU_WIDTH)).id("context-menu");
+        let mut top = INSET;
+        for (ix, entry) in entries.into_iter().enumerate() {
+            let h = entry.height();
+            match entry {
+                MenuEntry::Separator => panel = panel.child(separator(&theme)),
+                MenuEntry::Item {
+                    label,
+                    shortcut,
+                    enabled,
+                    action,
+                } => {
+                    let highlighted = matches!(&action, MenuAction::Sub(k) if open_sub == Some(*k));
+                    let item_top = top;
+                    let mut row = menu_item(("item", ix), &theme, enabled, highlighted)
+                        .child(div().flex_1().truncate().child(label));
+                    row =
+                        match action {
+                            MenuAction::Run(f) => row
+                                .child(div().text_xs().opacity(0.6).child(shortcut))
+                                // 他の項目に移ったらサブメニューを閉じる（Finder と同じ）
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if *hovered {
+                                        this.close_submenu(cx);
                                     }
                                 }))
-                            }),
-                    )
-                    .when(any_auto, |mut panel| {
-                        panel = panel.child(separator());
-                        for (ix, scope) in [
-                            InheritScope::Files,
-                            InheritScope::Subfolders,
-                            InheritScope::AllSubfolders,
-                            InheritScope::Everything,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            panel = panel.child(
-                                item(("inherit", ix).into(), scope.label().into(), "", true).on_click(act!(
-                                    |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                                        this.inherit_tag(scope, w, cx)
-                                    }
-                                )),
-                            );
-                        }
-                        panel
-                    })
-                    .child(separator())
-                    .child(item("zip".into(), "zip に圧縮".into(), "", count > 0).on_click(act!(
-                        |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                            this.archive_op(ArchiveOp::Compress(Format::Zip), w, cx)
-                        }
-                    )))
-                    .child(item("rar".into(), "rar に圧縮".into(), "", count > 0).on_click(act!(
-                        |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                            this.archive_op(ArchiveOp::Compress(Format::Rar), w, cx)
-                        }
-                    )))
-                    .when(all_archives, |panel| {
-                        panel.child(item("extract".into(), "解凍".into(), "", true).on_click(act!(
-                            |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                                this.archive_op(ArchiveOp::Extract, w, cx)
-                            }
-                        )))
-                    })
-                    .when(all_zip, |panel| {
-                        panel.child(item("to-rar".into(), "rar に変換".into(), "", true).on_click(act!(
-                            |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                                this.archive_op(ArchiveOp::Convert(Format::Rar), w, cx)
-                            }
-                        )))
-                    })
-                    .when(all_rar, |panel| {
-                        panel.child(item("to-zip".into(), "zip に変換".into(), "", true).on_click(act!(
-                            |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                                this.archive_op(ArchiveOp::Convert(Format::Zip), w, cx)
-                            }
-                        )))
-                    })
-                    .child(separator())
-                    .child(
-                        item("copy-name".into(), "名前をコピー".into(), "", count > 0).on_click(
-                            act!(|this: &mut Workspace,
-                                  _w: &mut Window,
-                                  cx: &mut Context<Workspace>| {
-                                let text = finder_ext::names_text(&this.selected_paths());
-                                this.copy_text(text, "名前", cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        item("copy-path".into(), "パスをコピー".into(), "", count > 0).on_click(
-                            act!(|this: &mut Workspace,
-                                  _w: &mut Window,
-                                  cx: &mut Context<Workspace>| {
-                                let text = finder_ext::paths_text(&this.selected_paths());
-                                this.copy_text(text, "パス", cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        item("search-name".into(), "名前で検索".into(), "", count > 0).on_click(
-                            act!(|this: &mut Workspace,
-                                  _w: &mut Window,
-                                  cx: &mut Context<Workspace>| {
-                                this.search_names(cx)
-                            }),
-                        ),
-                    );
-            }
-            MenuPage::RemoveTag(tags) => {
-                panel = panel.child(item("back".into(), "‹ 戻る".into(), "", true).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(menu) = &mut this.context_menu {
-                            menu.page = MenuPage::Main;
-                            cx.notify();
-                        }
-                    }),
-                ));
-                panel = panel.child(separator());
-                for (ix, tag) in tags.iter().enumerate() {
-                    let t = tag.clone();
-                    panel = panel.child(
-                        item(("remove", ix).into(), self.tag_display(tag), "", true).on_click(
-                            act!(|this: &mut Workspace,
-                                  w: &mut Window,
-                                  cx: &mut Context<Workspace>| {
-                                this.remove_tags(vec![t.clone()], w, cx)
-                            }),
-                        ),
-                    );
+                                .when(enabled, |d| {
+                                    d.on_click(cx.listener(move |this, _, window, cx| {
+                                        this.close_context_menu(cx);
+                                        f(this, window, cx);
+                                    }))
+                                }),
+                            // マウスを載せるとサブメニューを右側に開く（R-056）
+                            MenuAction::Sub(kind) => row
+                                .child(
+                                    gpui::svg()
+                                        .path(crate::assets::CHEVRON_PATH)
+                                        .size(px(9.0))
+                                        .text_color(if highlighted {
+                                            theme.selection_fg
+                                        } else {
+                                            theme.fg_muted
+                                        }),
+                                )
+                                .when(enabled, |d| {
+                                    d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                        if *hovered {
+                                            this.open_submenu(kind, item_top, cx);
+                                        }
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_submenu(kind, item_top, cx);
+                                    }))
+                                }),
+                        };
+                    panel = panel.child(row);
                 }
             }
-            MenuPage::Chip(tag) => {
-                let t = tag.clone();
-                let label = if count > 1 {
-                    format!("タグ「{}」を除去（{count} 項目）", self.tag_display(tag))
-                } else {
-                    format!("タグ「{}」を除去", self.tag_display(tag))
-                };
-                panel = panel.child(item("remove-chip".into(), label, "", true).on_click(act!(
-                    |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
-                        this.remove_tags(vec![t.clone()], w, cx)
-                    }
-                )));
-            }
-            MenuPage::OpenWith(apps) => {
-                panel = panel.child(item("back".into(), "‹ 戻る".into(), "", true).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(menu) = &mut this.context_menu {
-                            menu.page = MenuPage::Main;
-                            cx.notify();
-                        }
-                    }),
-                ));
-                panel = panel.child(separator());
-                if apps.is_empty() {
-                    panel = panel.child(item(
-                        "no-app".into(),
-                        "開けるアプリがありません".into(),
-                        "",
-                        false,
-                    ));
-                }
-                for (ix, app) in apps.iter().enumerate() {
-                    let path = app.path.clone();
-                    let label = if app.is_default {
-                        format!("{}（デフォルト）", app.name)
-                    } else {
-                        app.name.clone()
-                    };
-                    panel = panel.child(item(("app", ix).into(), label, "", true).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.close_context_menu(cx);
-                            this.open_with(path.clone(), cx);
-                        }),
-                    ));
-                }
-            }
+            top += h;
         }
+
+        let sub = menu.submenu.as_ref().map(|sub| {
+            let mut panel = menu_panel(&theme)
+                .id("context-submenu")
+                .w(px(SUBMENU_WIDTH))
+                .max_h(px(SUBMENU_MAX_HEIGHT))
+                .overflow_y_scroll();
+            let count = match &sub.items {
+                SubItems::Apps(apps) => apps.len().max(1),
+                SubItems::Tags(tags) => tags.len().max(1),
+            };
+            match &sub.items {
+                SubItems::Apps(apps) if apps.is_empty() => {
+                    panel = panel.child(
+                        menu_item("no-app", &theme, false, false).child("開けるアプリがありません"),
+                    );
+                }
+                SubItems::Apps(apps) => {
+                    for (ix, app) in apps.iter().enumerate() {
+                        let path = app.path.clone();
+                        let label = if app.is_default {
+                            format!("{}（デフォルト）", app.name)
+                        } else {
+                            app.name.clone()
+                        };
+                        panel = panel.child(
+                            menu_item(("app", ix), &theme, true, false)
+                                .child(crate::file_icons::icon_element(
+                                    self.icon_for_path(
+                                        &app.path,
+                                        fc_core::listing::EntryKind::Dir,
+                                        crate::file_icons::SMALL_ICON_PX,
+                                        cx,
+                                    ),
+                                    gpui::rems(1.0),
+                                    None,
+                                ))
+                                .child(div().flex_1().truncate().child(label))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_context_menu(cx);
+                                    this.open_with(path.clone(), cx);
+                                })),
+                        );
+                    }
+                }
+                SubItems::Tags(tags) => {
+                    for (ix, tag) in tags.iter().enumerate() {
+                        let t = tag.clone();
+                        panel = panel.child(
+                            menu_item(("tag", ix), &theme, true, false)
+                                .child(div().flex_1().truncate().child(self.tag_display(tag)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_context_menu(cx);
+                                    this.remove_tags(vec![t.clone()], window, cx);
+                                })),
+                        );
+                    }
+                }
+            }
+            let sub_h = (count as f32 * ITEM_HEIGHT + INSET * 2.0).min(SUBMENU_MAX_HEIGHT);
+            // 右に入らなければ左に出す
+            let sx = if x + MENU_WIDTH - 4.0 + SUBMENU_WIDTH > win_w - MARGIN {
+                x - SUBMENU_WIDTH + 4.0
+            } else {
+                x + MENU_WIDTH - 4.0
+            };
+            let sy = (y + sub.top - INSET)
+                .min(win_h - sub_h - MARGIN)
+                .max(MARGIN);
+            deferred(
+                anchored()
+                    .position(gpui::point(px(sx), px(sy)))
+                    .child(panel),
+            )
+            .with_priority(2)
+        });
 
         Some(
             div()
@@ -559,15 +583,127 @@ impl Workspace {
                         ),
                 )
                 .child(
-                    deferred(
-                        anchored()
-                            .position(menu.position)
-                            .snap_to_window()
-                            .child(panel),
-                    )
-                    .with_priority(1),
+                    deferred(anchored().position(gpui::point(px(x), px(y))).child(panel))
+                        .with_priority(1),
                 )
+                .children(sub)
                 .into_any_element(),
         )
     }
+}
+
+/// メニューの寸法（ピクセル）。項目の高さを固定し、サブメニューの位置を計算で決める。
+const MENU_WIDTH: f32 = 260.0;
+const SUBMENU_WIDTH: f32 = 240.0;
+const SUBMENU_MAX_HEIGHT: f32 = 420.0;
+const ITEM_HEIGHT: f32 = 24.0;
+const SEPARATOR_HEIGHT: f32 = 11.0;
+/// パネルの上下の内側の余白（枠を含む）。
+const INSET: f32 = 6.0;
+/// ウィンドウの端から空ける幅。
+const MARGIN: f32 = 6.0;
+
+type MenuFn = std::rc::Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+
+/// メニューの1行。
+enum MenuEntry {
+    Item {
+        label: String,
+        shortcut: &'static str,
+        enabled: bool,
+        action: MenuAction,
+    },
+    Separator,
+}
+
+enum MenuAction {
+    Run(MenuFn),
+    Sub(SubKind),
+}
+
+impl MenuEntry {
+    fn run(
+        label: impl Into<String>,
+        shortcut: &'static str,
+        enabled: bool,
+        f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    ) -> Self {
+        Self::Item {
+            label: label.into(),
+            shortcut,
+            enabled,
+            action: MenuAction::Run(std::rc::Rc::new(f)),
+        }
+    }
+
+    fn sub(label: impl Into<String>, enabled: bool, kind: SubKind) -> Self {
+        Self::Item {
+            label: label.into(),
+            shortcut: "",
+            enabled,
+            action: MenuAction::Sub(kind),
+        }
+    }
+
+    fn height(&self) -> f32 {
+        match self {
+            Self::Item { .. } => ITEM_HEIGHT,
+            Self::Separator => SEPARATOR_HEIGHT,
+        }
+    }
+}
+
+/// Finder と同じ見た目のメニューの枠（角の大きな丸み、薄い枠と影）。
+fn menu_panel(theme: &Theme) -> gpui::Div {
+    div()
+        .occlude()
+        .p(px(INSET - 1.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover_bg)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+}
+
+/// メニューの項目。マウスを載せると青地に白字（Finder と同じ）。
+fn menu_item(
+    id: impl Into<ElementId>,
+    theme: &Theme,
+    enabled: bool,
+    highlighted: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let theme = *theme;
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .h(px(ITEM_HEIGHT))
+        .rounded(px(5.0))
+        .text_sm()
+        .text_color(if !enabled {
+            theme.fg_muted.opacity(0.6)
+        } else if highlighted {
+            theme.selection_fg
+        } else {
+            theme.fg
+        })
+        .when(highlighted, |d| d.bg(theme.selection))
+        .when(enabled && !highlighted, |d| {
+            d.hover(move |s| s.bg(theme.selection).text_color(theme.selection_fg))
+        })
+}
+
+fn separator(theme: &Theme) -> gpui::Div {
+    div()
+        .flex_shrink_0()
+        .h(px(SEPARATOR_HEIGHT))
+        .px_2p5()
+        .flex()
+        .items_center()
+        .child(div().w_full().h(px(1.0)).bg(theme.border))
 }
