@@ -205,7 +205,13 @@ impl Tree {
     }
 
     fn select_range_to(&mut self, ix: usize) {
-        let anchor = self.anchor.unwrap_or(ix);
+        if self.rows.is_empty() {
+            return;
+        }
+        // 行が入れ替わった直後でも範囲外にならないよう、行数に収める
+        let last = self.rows.len() - 1;
+        let ix = ix.min(last);
+        let anchor = self.anchor.unwrap_or(ix).min(last);
         let (a, b) = if anchor <= ix {
             (anchor, ix)
         } else {

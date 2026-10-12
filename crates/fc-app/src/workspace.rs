@@ -1193,7 +1193,9 @@ impl Workspace {
         if self.view_mode == crate::icon_view::ViewMode::Icons {
             return self.move_cursor(-1, false, cx);
         }
-        let Some(c) = self.tree.cursor else { return };
+        let Some(c) = self.tree.cursor.filter(|&c| c < self.tree.len()) else {
+            return;
+        };
         if self.tree.rows[c].expanded {
             self.tree.collapse(c);
         } else if let Some(parent) = self.tree.parent_of(c) {

@@ -26,6 +26,7 @@ use workspace::Workspace;
 actions!(fc_app, [Quit]);
 
 fn main() {
+    install_panic_log();
     let started = Instant::now();
     let start_dir = std::env::args_os()
         .nth(1)
@@ -89,6 +90,31 @@ fn main() {
         cx.activate(true);
         measure(started, "window opened");
     });
+}
+
+/// パニックの内容と場所を `~/Library/Logs/file-classifier/panic.log` に追記する。
+/// macOS からの呼び出し（IME など）の中でのパニックは即座に強制終了になり、クラッシュレポートには
+/// 理由が残らないため。
+fn install_panic_log() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(home) = std::env::var_os("HOME") {
+            let dir = PathBuf::from(home).join("Library/Logs/file-classifier");
+            let _ = std::fs::create_dir_all(&dir);
+            let backtrace = std::backtrace::Backtrace::force_capture();
+            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let text = format!("[{now}] {info}\n{backtrace}\n");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("panic.log"))
+            {
+                use std::io::Write;
+                let _ = f.write_all(text.as_bytes());
+            }
+        }
+        default(info);
+    }));
 }
 
 /// `FC_MEASURE=1` のとき、起動からの経過時間を表示する（PLAN.md §11 の計測用）。

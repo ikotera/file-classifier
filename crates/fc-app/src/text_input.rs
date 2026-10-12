@@ -218,7 +218,7 @@ impl TextInput {
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
+                self.content[safe_range(&self.content, self.selected_range.clone())].to_string(),
             ));
         }
     }
@@ -226,7 +226,7 @@ impl TextInput {
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
+                self.content[safe_range(&self.content, self.selected_range.clone())].to_string(),
             ));
             self.replace_text_in_range(None, "", window, cx)
         }
@@ -325,6 +325,44 @@ impl TextInput {
     }
 }
 
+/// 範囲を文字列の長さと文字の境界に収める。IME から壊れた範囲が来ても、文字列の切り出しでパニックしない
+/// ようにするため（パニックは macOS からの呼び出しの中では捕まえられず、アプリが強制終了する）。
+fn safe_range(s: &str, r: Range<usize>) -> Range<usize> {
+    let floor = |mut i: usize| {
+        i = i.min(s.len());
+        while !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    };
+    let (a, b) = (floor(r.start), floor(r.end));
+    a.min(b)..a.max(b)
+}
+
+/// 変換中の文字を差し込んだ後の選択範囲。IME が渡す選択範囲は「差し込む文字列の中での UTF-16 位置」なので、
+/// 差し込む文字列を基準に UTF-8 位置へ直してから、差し込み位置を足す。
+/// （元のサンプルは入力欄全体を基準に換算していたため、前に日本語があると文字の途中を指し、強制終了の原因になった）
+fn marked_selection(
+    start: usize,
+    new_text: &str,
+    selected_utf16: Option<Range<usize>>,
+) -> Range<usize> {
+    let to_utf8 = |utf16: usize| {
+        let mut count = 0;
+        for (i, ch) in new_text.char_indices() {
+            if count >= utf16 {
+                return i;
+            }
+            count += ch.len_utf16();
+        }
+        new_text.len()
+    };
+    match selected_utf16 {
+        Some(r) => start + to_utf8(r.start)..start + to_utf8(r.end),
+        None => start + new_text.len()..start + new_text.len(),
+    }
+}
+
 impl EntityInputHandler for TextInput {
     fn text_for_range(
         &mut self,
@@ -371,11 +409,14 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
+        let range = safe_range(
+            &self.content,
+            range_utf16
+                .as_ref()
+                .map(|range_utf16| self.range_from_utf16(range_utf16))
+                .or(self.marked_range.clone())
+                .unwrap_or(self.selected_range.clone()),
+        );
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -393,11 +434,14 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
+        let range = safe_range(
+            &self.content,
+            range_utf16
+                .as_ref()
+                .map(|range_utf16| self.range_from_utf16(range_utf16))
+                .or(self.marked_range.clone())
+                .unwrap_or(self.selected_range.clone()),
+        );
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -406,11 +450,7 @@ impl EntityInputHandler for TextInput {
         } else {
             Some(range.start..range.start + new_text.len())
         };
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.end)
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.selected_range = marked_selection(range.start, new_text, new_selected_range_utf16);
         cx.notify();
     }
 
@@ -658,5 +698,32 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marked_selection_is_relative_to_inserted_text() {
+        // 「abあ」の後ろに変換中の「いう」を差し込み、IME が「い」の後ろ（UTF-16 で 1）を選択位置として渡す
+        let content = "abあいう";
+        let start = "abあ".len(); // 5
+        let sel = marked_selection(start, "いう", Some(1..1));
+        assert_eq!(sel, start + 3..start + 3);
+        assert!(content.is_char_boundary(sel.start));
+        assert_eq!(marked_selection(start, "いう", None), start + 6..start + 6);
+        // 範囲が文字列より長くても末尾に収まる
+        assert_eq!(marked_selection(0, "a", Some(0..9)), 0..1);
+    }
+
+    #[test]
+    fn safe_range_clamps_to_char_boundaries() {
+        let s = "abあい"; // あ: 2..5、い: 5..8
+        assert_eq!(safe_range(s, 3..6), 2..5);
+        assert_eq!(safe_range(s, 6..100), 5..8);
+        assert_eq!(safe_range(s, 7..1), 1..5);
+        assert_eq!(safe_range("", 3..4), 0..0);
     }
 }
