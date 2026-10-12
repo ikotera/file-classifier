@@ -6,6 +6,7 @@ mod assets;
 mod context_menu;
 mod dialog;
 mod icon_view;
+mod index_view;
 mod preview_pane;
 mod sidebar;
 mod text_input;
@@ -76,6 +77,8 @@ fn main() {
                         MenuItem::separator(),
                         MenuItem::action("Quick Look ペイン", workspace::TogglePreview),
                         MenuItem::action("隠しファイルの表示を切り替え", workspace::ToggleHidden),
+                        MenuItem::separator(),
+                        MenuItem::action("タグ索引を作り直す", workspace::RebuildIndex),
                     ],
                 },
             ]);

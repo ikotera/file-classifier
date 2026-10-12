@@ -78,6 +78,14 @@ enum Command {
     Retry { op: Option<String> },
     /// 名前で検索する（`#タグ` でタグの条件。範囲は指定フォルダの下、省略時は現在のフォルダ）
     Search { query: String, dir: Option<PathBuf> },
+    /// タグの索引を作り直す（引数なしでホーム・iCloud Drive・登録した場所を走査）、または引く
+    Index {
+        /// 指定したタグの項目を索引から一覧する（作り直しはしない）
+        #[arg(long)]
+        find: Option<String>,
+        /// 走査する場所（省略時は既定の起点）
+        roots: Vec<PathBuf>,
+    },
     /// 操作の記録を表示する
     Log {
         /// 表示する件数
@@ -231,6 +239,9 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
             );
             return Ok(ExitCode::SUCCESS);
         }
+        Command::Index { find, roots } => {
+            return index_command(&env, find.as_deref(), roots);
+        }
         Command::Log { count } => {
             log(&env.journal, *count)?;
             return Ok(ExitCode::SUCCESS);
@@ -354,6 +365,56 @@ fn log(journal: &Journal, count: usize) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// `fc index`: 索引を作り直すか、タグで引く。
+fn index_command(env: &Env, find: Option<&str>, roots: &[PathBuf]) -> Result<ExitCode, String> {
+    use fc_core::index::{self, ScanProgress, TagIndex};
+    let path = env.data.index_file();
+    let mut idx = TagIndex::load(&path);
+    if let Some(tag) = find {
+        let tag = TagName::new(tag).map_err(|e| e.to_string())?;
+        let started = std::time::Instant::now();
+        let hits = idx.find(&tag, &[]);
+        for (p, _) in &hits {
+            println!("{}", p.display());
+        }
+        eprintln!(
+            "{} 件（索引 {} 件から {:.1?}）",
+            hits.len(),
+            idx.len(),
+            started.elapsed()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let (roots, skip) = if roots.is_empty() {
+        index::default_roots(&[])
+    } else {
+        (absolute_all(roots)?, Vec::new())
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for root in roots {
+        let started = std::time::Instant::now();
+        let progress = ScanProgress::default();
+        let mut ex = fc_core::exclude::Exclusions::new(
+            env.config.exclude.clone(),
+            env.data.path().to_owned(),
+        );
+        if let Some(found) = index::scan(&root, &mut ex, &skip, &cancel, &progress) {
+            let n = found.len();
+            idx.replace_root(&root, found, fc_core::journal::now_secs());
+            eprintln!(
+                "{}: {} フォルダを走査、タグ付き {} 件、{:.1?}",
+                root.display(),
+                progress.dirs.load(std::sync::atomic::Ordering::Relaxed),
+                n,
+                started.elapsed()
+            );
+        }
+    }
+    idx.save(&path).map_err(|e| e.to_string())?;
+    eprintln!("索引: {} 件 → {}", idx.len(), path.display());
+    Ok(ExitCode::SUCCESS)
 }
 
 /// カンマ区切りのタグを解決する。語彙の別名も受け付ける。

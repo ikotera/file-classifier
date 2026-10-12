@@ -85,6 +85,11 @@ impl DataDir {
         self.0.join("vocabulary.toml")
     }
 
+    /// タグの索引（R-033。アプリが書き換える）。
+    pub fn index_file(&self) -> PathBuf {
+        self.0.join("tag-index.json")
+    }
+
     /// 画面の状態（列幅・開閉状態など。アプリが書き換える）。
     pub fn ui_state_file(&self) -> PathBuf {
         self.0.join("ui-state.toml")

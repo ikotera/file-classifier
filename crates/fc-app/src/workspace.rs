@@ -60,7 +60,8 @@ actions!(
         TogglePreview,
         ViewList,
         ViewIcons,
-        ToggleHidden
+        ToggleHidden,
+        RebuildIndex
     ]
 );
 
@@ -145,7 +146,7 @@ pub(crate) enum Dialog {
 pub struct Workspace {
     pub(crate) focus: FocusHandle,
     pub(crate) dialog_focus: FocusHandle,
-    scroll: UniformListScrollHandle,
+    pub(crate) scroll: UniformListScrollHandle,
     pub(crate) config: Arc<Config>,
     pub(crate) vocab: Arc<Vocabulary>,
     pub(crate) data: DataDir,
@@ -157,7 +158,7 @@ pub struct Workspace {
     forward: Vec<PathBuf>,
     pub(crate) tree: Tree,
     /// 読み込みの世代。古い読み込み結果を捨てるために使う。
-    generation: u64,
+    pub(crate) generation: u64,
     loading: bool,
     /// 計画・実行の最中（重ねて実行しない）。
     pub(crate) busy: bool,
@@ -167,8 +168,7 @@ pub struct Workspace {
     /// 右クリックメニュー（R-006）。
     pub(crate) context_menu: Option<crate::context_menu::ContextMenu>,
     /// ステータスバーに出すメッセージと、それがエラーかどうか。
-    message: Option<(String, bool)>,
-    pub(crate) places: Vec<(SharedString, PathBuf)>,
+    pub(crate) message: Option<(String, bool)>,
     /// ツールバーの検索欄（R-017）。
     search_input: Entity<TextInput>,
     /// 検索中なら、その状態。右ペインには検索結果を表示する。
@@ -196,6 +196,8 @@ pub struct Workspace {
     pub(crate) aliases: autotag::FolderAliases,
     /// 直近に警告した、同じタグに異なるフォルダ名がある組の数（同じ警告を繰り返さないため）。
     alias_conflicts_seen: usize,
+    /// タグの索引（R-033）。
+    pub(crate) idx: crate::index_view::IndexState,
 }
 
 /// 幅を変えられる列（R-022）。名前の列は残りの幅を使う。
@@ -215,12 +217,14 @@ pub(crate) struct SearchState {
     pub truncated: bool,
     /// Spotlight による内容検索か（R-021）。
     pub content: bool,
+    /// 左ペインのタグのクリックで、索引から一覧しているならそのタグ（R-033）。
+    pub tag: Option<TagName>,
     /// 実行中の検索を止める旗。新しい検索を始めるときに立てる。
-    cancel: Arc<AtomicBool>,
+    pub(crate) cancel: Arc<AtomicBool>,
 }
 
 /// 検索結果の上限件数。
-const SEARCH_LIMIT: usize = 5000;
+pub(crate) const SEARCH_LIMIT: usize = 5000;
 /// 入力が止まってから検索を始めるまでの時間。
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -292,7 +296,6 @@ impl Workspace {
             capturing: None,
             context_menu: None,
             message,
-            places: places(),
             search_input,
             search: None,
             search_content: false,
@@ -308,8 +311,10 @@ impl Workspace {
             col_drag: None,
             aliases: Default::default(),
             alias_conflicts_seen: 0,
+            idx: Default::default(),
         };
         this.load(start, cx);
+        this.start_index(cx);
         this
     }
 
@@ -347,6 +352,8 @@ impl Workspace {
                 this.loading = false;
                 match result {
                     Ok(entries) => {
+                        let dir = this.current.clone();
+                        this.index_listing(&dir, &entries, cx);
                         this.tree.set_root(entries);
                         this.note_aliases(cx);
                         this.restore_selection();
@@ -379,6 +386,10 @@ impl Workspace {
             // 検索中は同じ条件で探し直し、選択は変更後のパスで引き継ぐ
             search.root = map(&search.root);
             let selected: HashSet<PathBuf> = self.tree.selected.iter().map(|p| map(p)).collect();
+            if let Some(tag) = search.tag.clone() {
+                self.show_tag(tag, Some(selected), cx);
+                return;
+            }
             let query = search.query.clone();
             self.run_search(query, Some(selected), cx);
             return;
@@ -418,6 +429,11 @@ impl Workspace {
                 }
                 match lists {
                     (Ok(root_list), children) => {
+                        let dir = this.current.clone();
+                        this.index_listing(&dir, &root_list, cx);
+                        for (d, l) in &children {
+                            this.index_listing(d, l, cx);
+                        }
                         this.tree.restore(root_list, children, selected, cursor);
                         this.note_aliases(cx);
                         this.auto_expand(cx);
@@ -494,7 +510,9 @@ impl Workspace {
                 .spawn(async move { list_dir_with(&path, hidden) })
                 .await;
             this.update(cx, |this, cx| {
-                this.tree.insert_children(&dir, result.unwrap_or_default());
+                let list = result.unwrap_or_default();
+                this.index_listing(&dir, &list, cx);
+                this.tree.insert_children(&dir, list);
                 this.note_aliases(cx);
                 this.auto_expand(cx);
                 this.schedule_sizes(cx);
@@ -786,6 +804,7 @@ impl Workspace {
             Err(e) => return self.set_message(format!("記録に失敗しました: {e}"), true, cx),
         };
         let renames = outcome.renames();
+        self.index_renames(&renames, cx);
         if self.registry.apply_renames(&renames) {
             self.save_registry(cx);
         }
@@ -901,10 +920,11 @@ impl Workspace {
             Ok(_) => return,
             Err(e) => return self.set_message(format!("検索語が正しくありません: {e}"), true, cx),
         };
-        let root = self
-            .search
-            .as_ref()
-            .map_or_else(|| self.current.clone(), |s| s.root.clone());
+        // タグの一覧から続けて入力したときは、表示していたフォルダの下を探す
+        let root = match &self.search {
+            Some(s) if s.tag.is_none() => s.root.clone(),
+            _ => self.current.clone(),
+        };
         if let Some(old) = &self.search {
             old.cancel.store(true, Ordering::Relaxed);
         }
@@ -915,6 +935,7 @@ impl Workspace {
             running: true,
             truncated: false,
             content: self.search_content,
+            tag: None,
             cancel: cancel.clone(),
         });
         self.message = None;
@@ -975,6 +996,14 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    /// 検索欄の文字を差し替える（入力の出来事は起こさない）。
+    pub(crate) fn set_search_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let len = text.len();
+        let text = text.to_owned();
+        self.search_input
+            .update(cx, |input, cx| input.set_content(&text, len..len, cx));
     }
 
     /// 検索欄の「名前／内容」を切り替える。検索中なら同じ語で探し直す。
@@ -1593,6 +1622,7 @@ impl Workspace {
     ) -> Vec<AnyElement> {
         let theme = Theme::for_appearance(window.appearance());
         let focused = self.focus.is_focused(window);
+        let searching = self.search.is_some();
         range
             .filter_map(|ix| {
                 let row = self.tree.rows.get(ix)?;
@@ -1650,6 +1680,8 @@ impl Workspace {
                     .child(
                         div()
                             .truncate()
+                            // 検索結果では名前を優先して表示し、後ろの場所の表示を切り詰める
+                            .when(searching, |d| d.flex_shrink_0().max_w(gpui::relative(0.6)))
                             // フォルダは太字（R-025）
                             .when(entry.is_dir(), |d| d.font_weight(gpui::FontWeight::BOLD))
                             .child(SharedString::from(entry.display_name.clone())),
@@ -1670,16 +1702,19 @@ impl Workspace {
                         )
                     })
                     // 検索結果では、検索範囲からの場所を添える
-                    .when_some(search_location(entry, self.search.as_ref()), |d, loc| {
-                        d.child(
-                            div()
-                                .ml_2()
-                                .truncate()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(loc),
-                        )
-                    });
+                    .when_some(
+                        search_location(entry, self.search.as_ref(), &self.registry.locations),
+                        |d, loc| {
+                            d.child(
+                                div()
+                                    .ml_2()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(loc),
+                            )
+                        },
+                    );
                 Some(
                     div()
                         .id(("row", ix))
@@ -1788,7 +1823,16 @@ impl Workspace {
             } else {
                 theme.fg_muted
             })
-            .child(text)
+            .child(div().flex_1().min_w_0().truncate().child(text))
+            .when_some(self.idx.status.clone(), |d, status| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .pl_2()
+                        .text_color(theme.fg_muted)
+                        .child(status),
+                )
+            })
     }
 }
 
@@ -1860,6 +1904,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::toggle_preview))
             .on_action(cx.listener(Self::toggle_hidden))
+            .on_action(cx.listener(|this, _: &RebuildIndex, _, cx| this.rebuild_index(cx)))
             .on_mouse_move(cx.listener(Self::on_drag_move))
             .on_mouse_up(
                 MouseButton::Left,
@@ -1977,9 +2022,46 @@ pub(crate) fn shortcut_label(binding: &str) -> String {
 }
 
 /// 検索結果の項目の場所（検索範囲から見た親フォルダ）。検索中でなければ `None`。
-fn search_location(entry: &Entry, search: Option<&SearchState>) -> Option<String> {
+fn search_location(
+    entry: &Entry,
+    search: Option<&SearchState>,
+    locations: &[PathBuf],
+) -> Option<String> {
     let search = search?;
     let parent = entry.path.parent()?;
+    if search.tag.is_some() {
+        // タグの一覧は索引の全体から集めるので、場所は一番近い Locations（追加した場所・ホーム）からの相対で示す
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut roots: Vec<(String, &Path)> = locations
+            .iter()
+            .map(|l| {
+                (
+                    l.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    l.as_path(),
+                )
+            })
+            .collect();
+        if let Some(h) = home.as_deref() {
+            roots.push(("~".to_owned(), h));
+        }
+        let best = roots
+            .iter()
+            .filter(|(_, r)| parent.starts_with(r))
+            .max_by_key(|(_, r)| r.as_os_str().len());
+        return Some(match best {
+            Some((label, root)) => {
+                let rel = parent.strip_prefix(root).unwrap_or(parent);
+                if rel.as_os_str().is_empty() {
+                    format!("{label}/")
+                } else {
+                    format!("{label}/{}/", rel.display())
+                }
+            }
+            None => parent.display().to_string(),
+        });
+    }
     let rel = parent.strip_prefix(&search.root).ok()?;
     Some(if rel.as_os_str().is_empty() {
         "./".to_owned()
@@ -2022,36 +2104,6 @@ fn map_path(path: &Path, renames: &[(PathBuf, PathBuf)]) -> PathBuf {
         }
     }
     path.to_owned()
-}
-
-/// 左ペインの「場所」。
-fn places() -> Vec<(SharedString, PathBuf)> {
-    let mut v = Vec::new();
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        v.push(("ホーム".into(), home.clone()));
-        for (label, sub) in [
-            ("デスクトップ", "Desktop"),
-            ("書類", "Documents"),
-            ("ダウンロード", "Downloads"),
-        ] {
-            let p = home.join(sub);
-            if p.is_dir() {
-                v.push((label.into(), p));
-            }
-        }
-    }
-    if let Ok(volumes) = std::fs::read_dir("/Volumes") {
-        let mut vols: Vec<PathBuf> = volumes.flatten().map(|e| e.path()).collect();
-        vols.sort();
-        for p in vols {
-            let label = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            v.push((label.into(), p));
-        }
-    }
-    v
 }
 
 /// 変更日を `2026/10/12 14:03` の形にする（ローカル時刻）。

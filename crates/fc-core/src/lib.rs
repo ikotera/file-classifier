@@ -7,6 +7,7 @@ pub mod config;
 pub mod exclude;
 pub mod exec;
 pub mod filename;
+pub mod index;
 pub mod journal;
 pub mod listing;
 pub mod plan;

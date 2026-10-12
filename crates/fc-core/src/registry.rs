@@ -18,10 +18,15 @@ const TAG_KEYS: &str = "asdfghjklqwertyuiopzxcvbnm";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registry {
+    /// Targets（移動先フォルダ。R-032）。
     #[serde(default)]
     pub folders: Vec<FolderEntry>,
     #[serde(default)]
     pub tags: Vec<TagEntry>,
+    /// Locations に追加した場所（既定のホーム・iCloud Drive・Macintosh HD 以外。R-031）。
+    /// タグの索引の走査対象にもなる。
+    #[serde(default)]
+    pub locations: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +99,15 @@ impl Registry {
         true
     }
 
+    /// Locations に場所を追加する。登録済みなら何もしない。
+    pub fn add_location(&mut self, path: PathBuf) -> bool {
+        if self.locations.contains(&path) {
+            return false;
+        }
+        self.locations.push(path);
+        true
+    }
+
     pub fn key_in_use(&self, key: &str) -> bool {
         self.folders.iter().any(|f| f.key.as_deref() == Some(key))
             || self
@@ -110,6 +124,16 @@ impl Registry {
             for f in &mut self.folders {
                 if let Ok(rest) = f.path.strip_prefix(from) {
                     f.path = if rest.as_os_str().is_empty() {
+                        to.clone()
+                    } else {
+                        to.join(rest)
+                    };
+                    changed = true;
+                }
+            }
+            for l in &mut self.locations {
+                if let Ok(rest) = l.strip_prefix(from) {
+                    *l = if rest.as_os_str().is_empty() {
                         to.clone()
                     } else {
                         to.join(rest)

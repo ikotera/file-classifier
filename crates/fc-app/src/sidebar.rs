@@ -1,4 +1,4 @@
-//! 左ペイン: 登録済の移動先フォルダとタグ（ショートカット付き）、場所（R-001〜R-003）。
+//! 左ペイン: Targets（移動先フォルダ）・タグ（ショートカット付き）・Locations（R-001〜R-003、R-031〜R-033）。
 //!
 //! - フォルダアイコンのクリック: そのフォルダを右ペインに表示する（R-003）。
 //! - フォルダ名のクリック: 右ペインの選択項目をそのフォルダへ移動する（R-002）。
@@ -57,18 +57,20 @@ impl Workspace {
             .px_2()
             .pb_2();
 
-        // 移動先フォルダ
+        // Targets（移動先フォルダ。R-032）
         pane = pane.child(header(
-            "移動先フォルダ",
+            "Targets",
             plus("add-folder")
                 .on_click(cx.listener(|this, _, _, cx| this.register_selected_folders(cx))),
         ));
         if self.registry.folders.is_empty() {
             pane = pane.child(hint("右ペインでフォルダを選んで ＋", theme));
+        } else {
+            pane = pane.child(hint("クリック: 開く／右クリック: 移動", theme));
         }
         for (ix, f) in self.registry.folders.iter().enumerate() {
             let path = f.path.clone();
-            let nav = path.clone();
+            let open_path = path.clone();
             let active = path == self.current;
             let missing = !path.is_dir();
             pane =
@@ -86,17 +88,7 @@ impl Workspace {
                         .cursor_pointer()
                         .when(active, |d| d.bg(theme.selection_unfocused))
                         .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
-                        .child(
-                            div()
-                                .id(("folder-open", ix))
-                                .flex_shrink_0()
-                                .child("📁")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    window.focus(&this.focus);
-                                    this.navigate(nav.clone(), cx);
-                                })),
-                        )
+                        .child(div().flex_shrink_0().child("📁"))
                         .child(
                             div()
                                 .flex_1()
@@ -115,10 +107,18 @@ impl Workspace {
                                 cx.notify();
                             }),
                         ))
+                        // 左クリックでそのフォルダを開き、右クリックで選択項目を移動する（R-032）
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus);
-                            this.move_to(path.clone(), window, cx);
-                        })),
+                            this.navigate(open_path.clone(), cx);
+                        }))
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus);
+                                this.move_to(path.clone(), window, cx);
+                            }),
+                        ),
                 );
         }
 
@@ -130,10 +130,14 @@ impl Workspace {
         ));
         if self.registry.tags.is_empty() {
             pane = pane.child(hint("＋ でタグを登録", theme));
+        } else {
+            pane = pane.child(hint("クリック: 一覧／右クリック: 付与", theme));
         }
         for (ix, t) in self.registry.tags.iter().enumerate() {
             let add = t.name.clone();
+            let show = t.name.clone();
             let remove = t.name.clone();
+            let showing = self.search.as_ref().and_then(|s| s.tag.as_ref()) == Some(&t.name);
             // 表示名: 語彙の label、無ければ自動タグのフォルダ名（R-027）。異なるフォルダ名があれば ⚠
             let conflict = self
                 .aliases
@@ -159,7 +163,8 @@ impl Workspace {
                     .rounded_md()
                     .text_sm()
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover))
+                    .when(showing, |d| d.bg(theme.selection_unfocused))
+                    .when(!showing, |d| d.hover(|s| s.bg(theme.hover)))
                     .child(tag_chip(&t.name, &self.vocab, theme))
                     .child(
                         div()
@@ -201,40 +206,62 @@ impl Workspace {
                             },
                         )),
                     )
+                    // 左クリックでそのタグの項目を索引から一覧し、右クリックで選択項目に付与する（R-033）
                     .on_click(cx.listener(move |this, _, window, cx| {
                         window.focus(&this.focus);
-                        this.add_tags(vec![add.clone()], window, cx);
-                    })),
+                        this.show_tag(show.clone(), None, cx);
+                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.focus);
+                            this.add_tags(vec![add.clone()], window, cx);
+                        }),
+                    ),
             );
         }
 
-        // 場所（登録とは別に、移動のための入口）
-        pane = pane.child(
-            div()
-                .px_2()
-                .pt_3()
-                .pb_1()
-                .text_xs()
-                .text_color(theme.fg_muted)
-                .child("場所"),
-        );
-        for (ix, (label, path)) in self.places.iter().enumerate() {
-            let active = *path == self.current;
-            let path = path.clone();
+        // Locations（既定はホーム・iCloud Drive・Macintosh HD。＋で追加。R-031）
+        pane = pane.child(header(
+            "Locations",
+            plus("add-location").on_click(cx.listener(|this, _, _, cx| this.register_location(cx))),
+        ));
+        let defaults = default_locations();
+        let n_defaults = defaults.len();
+        let added = self
+            .registry
+            .locations
+            .iter()
+            .map(|p| (location_label(p), p.clone()));
+        for (ix, (label, path)) in defaults.into_iter().chain(added).enumerate() {
+            let active = path == self.current;
+            let removable = ix >= n_defaults;
+            let remove_path = path.clone();
             pane = pane.child(
                 div()
                     .id(("place", ix))
+                    .group("row")
                     .px_2()
                     .h(px(ROW_HEIGHT))
                     .flex()
                     .items_center()
+                    .gap_1()
                     .rounded_md()
                     .text_sm()
-                    .truncate()
                     .cursor_pointer()
                     .when(active, |d| d.bg(theme.selection_unfocused))
                     .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
-                    .child(label.clone())
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(removable, |d| {
+                        d.child(remove_button(("unregister-location", ix), theme).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.registry.locations.retain(|p| *p != remove_path);
+                                this.save_registry(cx);
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         window.focus(&this.focus);
                         this.navigate(path.clone(), cx);
@@ -292,6 +319,32 @@ impl Workspace {
             }))
     }
 
+    /// 右ペインで選択中のフォルダ（無ければ表示中のフォルダ）を Locations に追加する。
+    /// 追加した場所はタグの索引の走査対象にもなるので、走査を始める。
+    fn register_location(&mut self, cx: &mut Context<Self>) {
+        let mut dirs: Vec<_> = self
+            .tree
+            .selection()
+            .iter()
+            .filter(|e| e.is_dir())
+            .map(|e| e.path.clone())
+            .collect();
+        if dirs.is_empty() {
+            dirs.push(self.current.clone());
+        }
+        let added = dirs
+            .into_iter()
+            .filter(|d| self.registry.add_location(d.clone()))
+            .count();
+        self.save_registry(cx);
+        self.set_message(
+            format!("Locations に {added} 件追加しました（タグの索引にも加えます）"),
+            false,
+            cx,
+        );
+        self.scan_index(false, cx);
+    }
+
     /// 右ペインで選択中のフォルダを登録する。フォルダを選んでいなければ表示中のフォルダを登録する。
     fn register_selected_folders(&mut self, cx: &mut Context<Self>) {
         let mut dirs: Vec<_> = self
@@ -309,11 +362,7 @@ impl Workspace {
             .filter(|d| self.registry.add_folder(d.clone()))
             .count();
         self.save_registry(cx);
-        self.set_message(
-            format!("移動先フォルダを {added} 件登録しました"),
-            false,
-            cx,
-        );
+        self.set_message(format!("Targets に {added} 件登録しました"), false, cx);
     }
 
     fn open_add_tag(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
@@ -422,4 +471,27 @@ fn remove_button(id: (&'static str, usize), theme: &Theme) -> gpui::Stateful<gpu
         .group_hover("row", |s| s.visible())
         .hover(|s| s.bg(theme.border))
         .child("×")
+}
+
+/// 既定の Locations: ホーム、iCloud Drive（あれば）、Macintosh HD（R-031）。
+fn default_locations() -> Vec<(SharedString, std::path::PathBuf)> {
+    let mut v = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        let icloud = home.join("Library/Mobile Documents/com~apple~CloudDocs");
+        v.push(("ホーム".into(), home));
+        if icloud.is_dir() {
+            v.push(("iCloud Drive".into(), icloud));
+        }
+    }
+    v.push(("Macintosh HD".into(), std::path::PathBuf::from("/")));
+    v
+}
+
+fn location_label(path: &Path) -> SharedString {
+    path.file_name()
+        .map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+        .into()
 }
