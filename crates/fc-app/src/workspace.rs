@@ -2431,6 +2431,14 @@ impl Workspace {
             .when(self.view_mode == crate::icon_view::ViewMode::Icons, |d| {
                 d.child(div().pl_3().child(self.render_icon_slider(theme, cx)))
             })
+            // 版を常に右端に出す（dotfiles の shared-references/dev/versioning.md）
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pl_3()
+                    .text_color(theme.fg_muted)
+                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+            )
     }
 }
 
