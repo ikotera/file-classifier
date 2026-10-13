@@ -149,8 +149,8 @@ pub(crate) enum Dialog {
     AddTag(Entity<TextInput>),
     /// 名前の変更（R-005・R-062〜R-064。ブロック編集）。
     Rename(Box<crate::rename_editor::RenameEditor>),
-    /// 設定画面（R-026）。`fonts` はシステムに入っているフォントファミリー。
-    Settings { fonts: Vec<SharedString> },
+    /// 設定画面（R-026・R-069）。
+    Settings(Box<crate::search_engines::SettingsState>),
 }
 
 pub struct Workspace {
@@ -2149,9 +2149,9 @@ impl Workspace {
         fonts.retain(|f| !f.starts_with('.'));
         fonts.sort_by_key(|f| f.to_lowercase());
         fonts.dedup();
-        self.dialog = Some(Dialog::Settings {
-            fonts: fonts.into_iter().map(SharedString::from).collect(),
-        });
+        let fonts = fonts.into_iter().map(SharedString::from).collect();
+        let state = self.new_settings_state(fonts, window, cx);
+        self.dialog = Some(Dialog::Settings(Box::new(state)));
         window.focus(&self.dialog_focus);
         cx.notify();
     }

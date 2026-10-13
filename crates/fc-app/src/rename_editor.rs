@@ -8,7 +8,8 @@
 //! - 「置き換え」でプレビューの名前を新しいブロックに分け直し、続けて編集できる。「書き換え」（Enter）で実行。
 //! - 画面は題名の部分をドラッグして動かせる。タグと拡張子は変えない。
 //! - ブロックを画面の外へドラッグすると消える。⌃Z（⌘Z）で戻す（R-068）。
-//! - プレビューの名前は、右の虫眼鏡で Google 検索できる（右クリックメニューの「名前で検索」と同じ。R-067）。
+//! - プレビューの名前は、左の虫眼鏡で検索できる（右クリックメニューの「名前で検索」と同じ既定の検索エンジン。
+//!   R-067・R-069）。
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -315,14 +316,11 @@ impl Workspace {
         }
     }
 
-    /// プレビューの名前（タグと拡張子を除く）を Google 検索する（R-067）。
+    /// プレビューの名前（タグと拡張子を除く）を既定の検索エンジンで検索する（R-067・R-069）。
     fn search_preview(&mut self, term: &str, cx: &mut Context<Self>) {
         let term = term.trim();
-        if term.is_empty() {
-            return;
-        }
-        if let Err(e) = fc_mac::open_url(&fc_mac::finder_ext::google_search_url(term)) {
-            self.set_message(format!("ブラウザを開けません: {e}"), true, cx);
+        if !term.is_empty() {
+            self.open_search(term, cx);
         }
     }
 
@@ -345,6 +343,7 @@ impl Workspace {
         let problems = editor.problems(&results);
         let can_commit = problems.iter().all(Option::is_none);
         let many = editor.targets.len() > 1;
+        let engine = self.search_engine_name();
         let section = |label: &'static str| {
             div()
                 .text_xs()
@@ -601,7 +600,7 @@ impl Workspace {
                                 13.0,
                             ))
                             .tooltip(crate::chrome::Tooltip::text(
-                                "この名前で Google 検索（タグと拡張子を除く）",
+                                format!("この名前を {engine} で検索（タグと拡張子を除く）"),
                                 None,
                             ))
                             .on_click(

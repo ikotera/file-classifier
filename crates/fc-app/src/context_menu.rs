@@ -244,12 +244,12 @@ impl Workspace {
         }
     }
 
-    /// 選択中の項目ごとに、タグと拡張子を除いた名前で Google 検索する（1件ごとにタブを開く）。
+    /// 選択中の項目ごとに、タグと拡張子を除いた名前を既定の検索エンジンで検索する（1件ごとにタブを開く。R-069）。
     fn search_names(&mut self, cx: &mut Context<Self>) {
         for entry in self.tree.selection() {
             let term = finder_ext::search_term(&entry.path, entry.is_dir());
-            if let Err(e) = fc_mac::open_url(&finder_ext::google_search_url(&term)) {
-                return self.set_message(format!("ブラウザを開けません: {e}"), true, cx);
+            if !self.open_search(&term, cx) {
+                return;
             }
         }
     }
@@ -433,9 +433,13 @@ impl Workspace {
                 this.copy_text(text, "パス", cx);
             },
         ));
-        v.push(MenuEntry::run("名前で検索", "", any, |this, _, cx| {
-            this.search_names(cx)
-        }));
+        let engine = self.search_engine_name();
+        v.push(MenuEntry::run(
+            format!("名前で検索（{engine}）"),
+            "",
+            any,
+            |this, _, cx| this.search_names(cx),
+        ));
         v
     }
 

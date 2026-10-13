@@ -52,7 +52,7 @@ impl Workspace {
                     })
                 })
                 .into_any_element(),
-            Dialog::Settings { fonts } => self.render_settings(fonts, theme, cx).into_any_element(),
+            Dialog::Settings(state) => self.render_settings(state, theme, cx).into_any_element(),
             Dialog::Rename(editor) => self.render_rename_editor(editor, theme, cx),
         };
         let (rename, offset) = match self.dialog.as_ref() {
@@ -190,7 +190,7 @@ impl Workspace {
     /// 設定画面（R-026）。変更はすぐ反映し、保存する。
     fn render_settings(
         &self,
-        fonts: &[SharedString],
+        state: &crate::search_engines::SettingsState,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -213,14 +213,15 @@ impl Workspace {
             .id("font-list")
             .flex()
             .flex_col()
-            .max_h(px(280.0))
+            .h(px(180.0))
+            .flex_none()
             .overflow_y_scroll()
             .rounded_md()
             .border_1()
             .border_color(theme.border)
             .bg(theme.bg);
         let current = a.font_family.clone();
-        let choices = std::iter::once(None).chain(fonts.iter().map(|f| Some(f.to_string())));
+        let choices = std::iter::once(None).chain(state.fonts.iter().map(|f| Some(f.to_string())));
         for (ix, choice) in choices.enumerate() {
             let selected = choice == current;
             let label: SharedString = choice
@@ -246,10 +247,15 @@ impl Workspace {
                     ),
             );
         }
-        div()
+        // 項目が多いので、画面に収まらないときは中を巻き取る（「閉じる」は巻き取らずに常に出す）
+        let body = div()
+            .id("settings-body")
             .flex()
             .flex_col()
             .gap_3()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .child(div().text_base().child("設定"))
             .child(div().text_sm().text_color(theme.fg_muted).child("フォント"))
             .child(
@@ -302,6 +308,14 @@ impl Workspace {
             )
             .child(div().text_sm().child("ファミリー"))
             .child(list)
+            .child(self.render_search_engines(state, theme, cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_1()
+            .min_h_0()
+            .child(body)
             .child(
                 div().flex().justify_end().child(
                     div()

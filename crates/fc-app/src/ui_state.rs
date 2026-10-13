@@ -33,6 +33,78 @@ pub struct UiState {
     pub selections: HashMap<PathBuf, Vec<PathBuf>>,
     /// 外観の設定（R-026）。
     pub appearance: Appearance,
+    /// 名前で検索するときの検索エンジン（R-069）。
+    pub search: SearchEngines,
+}
+
+/// 登録した検索エンジンと、そのうち既定のもの（R-069。設定画面で変える）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchEngines {
+    pub engines: Vec<SearchEngine>,
+    /// 既定の検索エンジンの名前。
+    pub default: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchEngine {
+    pub name: String,
+    /// URL の型。`%s` に検索語が入る。
+    pub url: String,
+}
+
+impl Default for SearchEngines {
+    fn default() -> Self {
+        let engine = |name: &str, url: &str| SearchEngine {
+            name: name.to_owned(),
+            url: url.to_owned(),
+        };
+        Self {
+            engines: vec![
+                engine("Google", fc_mac::finder_ext::GOOGLE_TEMPLATE),
+                engine("Bing", "https://www.bing.com/search?q=%s"),
+                engine("DuckDuckGo", "https://duckduckgo.com/?q=%s"),
+            ],
+            default: "Google".to_owned(),
+        }
+    }
+}
+
+impl SearchEngines {
+    /// 既定の検索エンジン。名前が見つからなければ最初のもの、1つも無ければ Google。
+    pub fn current(&self) -> SearchEngine {
+        self.engines
+            .iter()
+            .find(|e| e.name == self.default)
+            .or(self.engines.first())
+            .cloned()
+            .unwrap_or_else(|| SearchEngine {
+                name: "Google".to_owned(),
+                url: fc_mac::finder_ext::GOOGLE_TEMPLATE.to_owned(),
+            })
+    }
+
+    /// 登録する。同じ名前があれば URL を置き換える。
+    pub fn upsert(&mut self, name: &str, url: &str) {
+        match self.engines.iter_mut().find(|e| e.name == name) {
+            Some(e) => e.url = url.to_owned(),
+            None => self.engines.push(SearchEngine {
+                name: name.to_owned(),
+                url: url.to_owned(),
+            }),
+        }
+    }
+
+    /// 消す。最後の1つは消さない。既定のものを消したら、最初のものを既定にする。
+    pub fn remove(&mut self, name: &str) {
+        if self.engines.len() <= 1 {
+            return;
+        }
+        self.engines.retain(|e| e.name != name);
+        if !self.engines.iter().any(|e| e.name == self.default) {
+            self.default = self.engines[0].name.clone();
+        }
+    }
 }
 
 /// 外観の設定（R-026。設定画面で変える）。
@@ -106,6 +178,7 @@ impl Default for UiState {
             show_hidden: false,
             selections: HashMap::new(),
             appearance: Appearance::default(),
+            search: SearchEngines::default(),
         }
     }
 }
@@ -215,6 +288,33 @@ mod tests {
         assert_eq!(s.column_order, [Col::Name, Col::Size, Col::Tags, Col::Date]);
         s.move_column(Col::Date, Col::Name);
         assert_eq!(s.column_order, [Col::Date, Col::Name, Col::Size, Col::Tags]);
+    }
+
+    #[test]
+    fn search_engines() {
+        let mut s = SearchEngines::default();
+        assert_eq!(s.current().name, "Google");
+        s.upsert("Bing", "https://www.bing.com/search?form=x&q=%s");
+        s.upsert("Kagi", "https://kagi.com/search?q=%s");
+        s.default = "Kagi".to_owned();
+        assert_eq!(s.engines.len(), 4);
+        assert_eq!(s.engines[1].url, "https://www.bing.com/search?form=x&q=%s");
+        assert_eq!(s.current().url, "https://kagi.com/search?q=%s");
+        // 既定のものを消すと最初のものが既定になる。最後の1つは消えない
+        s.remove("Kagi");
+        assert_eq!(s.default, "Google");
+        for n in ["Google", "Bing", "DuckDuckGo"] {
+            s.remove(n);
+        }
+        assert_eq!(s.engines.len(), 1);
+        assert_eq!(s.current().name, "DuckDuckGo");
+        // 保存と読み込み
+        let text = toml::to_string(&UiState {
+            search: s.clone(),
+            ..UiState::default()
+        })
+        .unwrap();
+        assert_eq!(toml::from_str::<UiState>(&text).unwrap().search, s);
     }
 
     #[test]
