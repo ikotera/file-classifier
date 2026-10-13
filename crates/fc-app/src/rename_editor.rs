@@ -7,6 +7,8 @@
 //!   （`fc_core::blocks`）。
 //! - 「置き換え」でプレビューの名前を新しいブロックに分け直し、続けて編集できる。「書き換え」（Enter）で実行。
 //! - 画面は題名の部分をドラッグして動かせる。タグと拡張子は変えない。
+//! - ブロックを画面の外へドラッグすると消える。⌃Z（⌘Z）で戻す（R-068）。
+//! - プレビューの名前は、右の虫眼鏡で Google 検索できる（右クリックメニューの「名前で検索」と同じ。R-067）。
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -35,6 +37,8 @@ pub(crate) struct RenameEditor {
     pub offset: (f32, f32),
     /// 括弧の選択肢を開いているブロック。
     bracket_menu: Option<usize>,
+    /// 外へドラッグして消したブロックと、その位置（新しい順に戻す）。
+    removed: Vec<(usize, BlockBox)>,
 }
 
 struct Target {
@@ -55,7 +59,7 @@ struct BlockBox {
 /// ドラッグ中のブロック（並べ替え用）。
 #[derive(Clone)]
 pub(crate) struct BlockDrag {
-    ix: usize,
+    pub ix: usize,
     label: SharedString,
 }
 
@@ -166,6 +170,7 @@ impl Workspace {
             sep,
             offset: (0.0, 0.0),
             bracket_menu: None,
+            removed: Vec::new(),
         };
         self.rebuild_blocks(&mut editor, window, cx);
         self.dialog = Some(crate::workspace::Dialog::Rename(Box::new(editor)));
@@ -182,6 +187,7 @@ impl Workspace {
         editor.names = editor.current.iter().map(|n| blocks::split(n)).collect();
         editor.cols = blocks::columns(&editor.names);
         editor.bracket_menu = None;
+        editor.removed.clear();
         let mut boxes = vec![self.new_block_box(None, "", BracketChoice::Set(None), window, cx)];
         for (i, c) in editor.cols.clone().iter().enumerate() {
             boxes.push(self.new_block_box(Some(i), &c.pattern(), c.bracket, window, cx));
@@ -282,6 +288,41 @@ impl Workspace {
             editor.boxes.insert(to, b);
             editor.bracket_menu = None;
             cx.notify();
+        }
+    }
+
+    /// ブロックを消す（画面の外へドラッグしたとき）。
+    pub(crate) fn remove_block(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(editor) = self.rename_editor_mut()
+            && ix < editor.boxes.len()
+        {
+            let b = editor.boxes.remove(ix);
+            editor.removed.push((ix, b));
+            editor.bracket_menu = None;
+            cx.notify();
+        }
+    }
+
+    /// 最後に消したブロックを元の位置に戻す。
+    pub(crate) fn restore_block(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.rename_editor_mut()
+            && let Some((ix, b)) = editor.removed.pop()
+        {
+            let ix = ix.min(editor.boxes.len());
+            editor.boxes.insert(ix, b);
+            editor.bracket_menu = None;
+            cx.notify();
+        }
+    }
+
+    /// プレビューの名前（タグと拡張子を除く）を Google 検索する（R-067）。
+    fn search_preview(&mut self, term: &str, cx: &mut Context<Self>) {
+        let term = term.trim();
+        if term.is_empty() {
+            return;
+        }
+        if let Err(e) = fc_mac::open_url(&fc_mac::finder_ext::google_search_url(term)) {
+            self.set_message(format!("ブラウザを開けません: {e}"), true, cx);
         }
     }
 
@@ -491,11 +532,24 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_between()
-            .child(section(if many {
-                "置き換え（同じ位置のブロックの違う部分は ＊）"
-            } else {
-                "置き換え"
-            }))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(section(if many {
+                        "置き換え（同じ位置のブロックの違う部分は ＊）"
+                    } else {
+                        "置き換え"
+                    }))
+                    .child(div().text_xs().text_color(theme.fg_muted).child(
+                        if editor.removed.is_empty() {
+                            "枠の外へドラッグで削除"
+                        } else {
+                            "枠の外へドラッグで削除・⌃Z で戻す"
+                        },
+                    )),
+            )
             .child(
                 div()
                     .flex()
@@ -520,11 +574,40 @@ impl Workspace {
 
         // 下段: プレビュー
         let mut preview = list_box().id("rename-preview").overflow_y_scroll();
-        for ((t, r), problem) in editor.targets.iter().zip(&results).zip(&problems) {
+        for (k, ((t, r), problem)) in editor
+            .targets
+            .iter()
+            .zip(&results)
+            .zip(&problems)
+            .enumerate()
+        {
+            let term = r.clone();
             preview = preview.child(
                 div()
                     .flex()
+                    .items_center()
                     .gap_2()
+                    .child(
+                        div()
+                            .id(("preview-search", k))
+                            .flex_shrink_0()
+                            .p_0p5()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .child(crate::chrome::toolbar_icon_sized(
+                                "icons/search.svg",
+                                theme.fg_muted,
+                                13.0,
+                            ))
+                            .tooltip(crate::chrome::Tooltip::text(
+                                "この名前で Google 検索（タグと拡張子を除く）",
+                                None,
+                            ))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.search_preview(&term, cx)),
+                            ),
+                    )
                     .child(div().truncate().child(format!("{r}{}", t.suffix)))
                     .when_some(*problem, |d, p| {
                         d.child(

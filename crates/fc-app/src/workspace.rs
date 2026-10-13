@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
 use fc_core::autotag;
@@ -54,6 +54,8 @@ actions!(
         Undo,
         Confirm,
         Dismiss,
+        CancelJob,
+        RestoreBlock,
         Trash,
         StartRename,
         CopyFiles,
@@ -80,6 +82,9 @@ macro_rules! builtin_keys {
             cx.bind_keys([
                 gpui::KeyBinding::new("enter", Confirm, dialog),
                 gpui::KeyBinding::new("escape", Dismiss, dialog),
+                // 名前の変更画面で、外へドラッグして消したブロックを戻す（R-068）
+                gpui::KeyBinding::new("ctrl-z", RestoreBlock, dialog),
+                gpui::KeyBinding::new("cmd-z", RestoreBlock, dialog),
             ]);
             let ctx = Some(CONTEXT);
             cx.bind_keys([$(gpui::KeyBinding::new($key, $action, ctx)),*]);
@@ -110,6 +115,8 @@ builtin_keys! {
     "cmd-shift-." => ToggleHidden,
     "cmd-," => OpenSettings,
     "cmd-t" => TogglePreview,
+    // 圧縮・解凍などの実行中の処理を止める（Esc でも止まる。R-065）
+    "cmd-." => CancelJob,
     // Enter は確認画面では「実行」、それ以外では名前変更（Finder と同じ。名前変更は Space でも始める。R-061）
     "enter" => Confirm,
     "escape" => Dismiss,
@@ -166,6 +173,8 @@ pub struct Workspace {
     loading: bool,
     /// 計画・実行の最中（重ねて実行しない）。
     pub(crate) busy: bool,
+    /// 進み具合を出す時間の掛かる処理（圧縮・解凍など。R-065）。
+    pub(crate) job: Option<Job>,
     /// 実行後に、タグが変わった自動タグのフォルダの中のファイルへの付与を提案するか。
     chain_after: bool,
     pub(crate) dialog: Option<Dialog>,
@@ -336,6 +345,7 @@ impl Workspace {
             generation: 0,
             loading: false,
             busy: false,
+            job: None,
             chain_after: true,
             dialog: None,
             capturing: None,
@@ -430,7 +440,7 @@ impl Workspace {
     }
 
     /// 展開状態と選択を保ったまま読み直す。`renames` は直前の操作で変わったパス（選択の追従に使う）。
-    fn reload(&mut self, renames: Vec<(PathBuf, PathBuf)>, cx: &mut Context<Self>) {
+    pub(crate) fn reload(&mut self, renames: Vec<(PathBuf, PathBuf)>, cx: &mut Context<Self>) {
         let map = |p: &Path| map_path(p, &renames);
         self.current = map(&self.current);
         if let Some(search) = &mut self.search {
@@ -2355,7 +2365,9 @@ impl Workspace {
 
     fn render_status(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.tree.selected.len();
-        let (text, is_error) = if self.loading {
+        let (text, is_error) = if let Some(job) = &self.job {
+            (job.status(), false)
+        } else if self.loading {
             ("読み込み中…".to_owned(), false)
         } else if let Some(search) = self.search.as_ref().filter(|s| s.running) {
             (format!("検索中…（{}）", search.root.display()), false)
@@ -2402,6 +2414,9 @@ impl Workspace {
                 theme.fg_muted
             })
             .child(div().flex_1().min_w_0().truncate().child(text))
+            .when_some(self.job.as_ref(), |d, job| {
+                d.child(self.render_job_controls(job, theme, cx))
+            })
             .when_some(self.idx.status.clone(), |d, status| {
                 d.child(
                     div()
@@ -2510,8 +2525,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ViewIcons, _, cx| {
                 this.set_view_mode(crate::icon_view::ViewMode::Icons, cx)
             }))
+            .on_action(cx.listener(|this, _: &CancelJob, _, cx| this.cancel_job(cx)))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                if this.context_menu.is_some() {
+                if this.job.is_some() {
+                    this.cancel_job(cx);
+                } else if this.context_menu.is_some() {
                     this.close_context_menu(cx);
                 } else if this.dialog.is_some() {
                     this.close_dialog(window, cx);
@@ -2797,5 +2815,124 @@ mod tests {
         for k in BUILTIN_KEYS {
             assert!(Keystroke::parse(k).is_ok(), "{k}");
         }
+    }
+}
+
+/// 進み具合を出す時間の掛かる処理（R-065）。処理の側が `permille` を更新し、`cancel` を見る。
+pub(crate) struct Job {
+    /// 「zip に圧縮」など。
+    pub label: String,
+    pub count: usize,
+    /// 進み具合（0〜1000）。
+    pub permille: Arc<AtomicU32>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Job {
+    pub fn new(label: String, count: usize) -> Self {
+        Self {
+            label,
+            count,
+            permille: Arc::default(),
+            cancel: Arc::default(),
+        }
+    }
+
+    pub fn fraction(&self) -> f32 {
+        (self.permille.load(Ordering::Relaxed) as f32 / 1000.0).clamp(0.0, 1.0)
+    }
+
+    fn status(&self) -> String {
+        if self.cancel.load(Ordering::Relaxed) {
+            format!("{}をキャンセルしています…", self.label)
+        } else {
+            format!(
+                "{}中… {}%（{} 件）",
+                self.label,
+                (self.fraction() * 100.0).floor() as u32,
+                self.count
+            )
+        }
+    }
+}
+
+impl Workspace {
+    /// 処理を始める。終わるまで、ステータスバーの進み具合を描き直し続ける。
+    pub(crate) fn start_job(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
+        self.job = Some(job);
+        self.message = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let running = this
+                    .update(cx, |this, cx| {
+                        cx.notify();
+                        this.job.is_some()
+                    })
+                    .unwrap_or(false);
+                if !running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 実行中の処理を止める（作りかけと、その処理で作った物は消して元に戻す）。
+    pub(crate) fn cancel_job(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Ordering::Relaxed);
+            cx.notify();
+        }
+    }
+
+    fn render_job_controls(
+        &self,
+        job: &Job,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = *theme;
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .pl_2()
+            .child(
+                div()
+                    .w(px(140.0))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(theme.border)
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(theme.selection)
+                            .w(gpui::relative(job.fraction())),
+                    ),
+            )
+            .child(
+                div()
+                    .id("cancel-job")
+                    .px_2()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.button_bg)
+                    .text_color(theme.fg)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .child("キャンセル")
+                    .tooltip(crate::chrome::Tooltip::text(
+                        "処理を止めて元に戻す",
+                        Some("Esc・⌘."),
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
+            )
     }
 }

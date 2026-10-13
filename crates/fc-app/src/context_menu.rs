@@ -7,7 +7,8 @@
 //! 一覧のタグの札を右クリックしたときは、そのタグの除去だけを出す（R-052）。
 //! 見た目は Finder に合わせ、「▸」の付いた項目はマウスを載せると右側にサブメニューを開く（R-056）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use fc_core::autotag::InheritScope;
 use fc_core::tag::TagName;
@@ -21,7 +22,7 @@ use gpui::{
 };
 
 use crate::theme::Theme;
-use crate::workspace::{StartRename, Trash, Workspace};
+use crate::workspace::{Job, StartRename, Trash, Workspace};
 
 pub(crate) struct ContextMenu {
     /// 開いた位置（ウィンドウ座標）。
@@ -135,44 +136,80 @@ impl Workspace {
         }
     }
 
-    /// 選択中の項目を圧縮・解凍・変換する（R-019）。出来上がったら元はゴミ箱へ移し、⌘Z で戻せるよう記録する。
+    /// 選択中の項目を圧縮・解凍・変換する（R-019）。全て出来上がったら元はゴミ箱へ移し、⌘Z で戻せるよう記録する。
+    /// 進み具合をステータスバーに出し、途中で止めると、それまでに作った物を消して元に戻す（R-065）。
     fn archive_op(&mut self, op: ArchiveOp, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.selected_paths();
         if targets.is_empty() || self.busy {
             return;
         }
         self.busy = true;
-        self.set_message(
-            format!("{}中…（{} 件）", op.label(), targets.len()),
-            false,
-            cx,
-        );
+        let job = Job::new(op.label(), targets.len());
+        let (permille, cancel) = (job.permille.clone(), job.cancel.clone());
+        self.start_job(job, window, cx);
         let journal = self.journal.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let results = targets
+                    let n = targets.len() as f32;
+                    let mut made = Vec::new();
+                    for (i, path) in targets.into_iter().enumerate() {
+                        let report = |f: f32| {
+                            let total = (i as f32 + f.clamp(0.0, 1.0)) / n;
+                            permille.store((total * 1000.0) as u32, Ordering::Relaxed);
+                        };
+                        let ctl = archive::Ctl {
+                            cancel: &cancel,
+                            report: &report,
+                        };
+                        let r = match op {
+                            ArchiveOp::Compress(f) => archive::compress_with(&path, f, ctl),
+                            ArchiveOp::Extract => archive::extract_with(&path, ctl),
+                            ArchiveOp::Convert(f) => archive::convert_with(&path, f, ctl),
+                        };
+                        if cancel.load(Ordering::Relaxed) {
+                            // 元に戻す: この操作で作った物を消す（元はまだゴミ箱へ移していない）
+                            made.push((path, r.map_err(|e| e.to_string())));
+                            for (_, m) in &made {
+                                if let Ok(p) = m {
+                                    remove_created(p);
+                                }
+                            }
+                            return None;
+                        }
+                        made.push((path, r.map_err(|e| e.to_string())));
+                    }
+                    // 出来上がった物があるときだけ、元をゴミ箱へ移す
+                    let results = made
                         .into_iter()
-                        .map(|path| {
-                            let made = match op {
-                                ArchiveOp::Compress(f) => archive::compress(&path, f),
-                                ArchiveOp::Extract => archive::extract(&path),
-                                ArchiveOp::Convert(f) => archive::convert(&path, f),
-                            };
-                            // 出来上がった物があるときだけ、元をゴミ箱へ移す
-                            let trashed = made
-                                .map_err(|e| e.to_string())
-                                .and_then(|_| fc_mac::move_to_trash(&path));
+                        .map(|(path, m)| {
+                            let trashed = m.and_then(|_| fc_mac::move_to_trash(&path));
                             (path, trashed)
                         })
                         .collect();
                     let description = format!("{}（元をゴミ箱へ）", op.label());
-                    fc_core::exec::record_external(&journal, &description, results)
+                    Some(fc_core::exec::record_external(
+                        &journal,
+                        &description,
+                        results,
+                    ))
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.finish(result, &format!("{}: ", op.label()), false, window, cx)
+                this.job = None;
+                match result {
+                    Some(r) => this.finish(r, &format!("{}: ", op.label()), false, window, cx),
+                    None => {
+                        this.busy = false;
+                        this.set_message(
+                            format!("{}をキャンセルし、元に戻しました", op.label()),
+                            false,
+                            cx,
+                        );
+                        this.reload(Vec::new(), cx);
+                    }
+                }
             })
             .ok();
         })
@@ -706,4 +743,13 @@ fn separator(theme: &Theme) -> gpui::Div {
         .flex()
         .items_center()
         .child(div().w_full().h(px(1.0)).bg(theme.border))
+}
+
+/// 取り消した処理が作ったアーカイブや解凍先を消す（直前に新しく作った物だけを渡すこと）。
+fn remove_created(path: &Path) {
+    let _ = if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
 }

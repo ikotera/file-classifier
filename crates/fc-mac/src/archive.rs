@@ -6,12 +6,15 @@
 //! - 元のファイルは消さない。消す（ゴミ箱へ移す）かどうかは呼び出し側が決める。
 //! - 途中で失敗したら作りかけを消す。解凍は隠しフォルダに展開してから移すので、中途半端な状態が残らない。
 //! - 解凍先の名前が使われていれば、Finder と同じく「名前 2」のように番号を付ける。
+//! - 進み具合（0〜1）を知らせ、途中で止められる（R-065。[`Ctl`]）。止めたときも作りかけは残さない。
 
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use fc_core::TaggedName;
 
@@ -51,8 +54,43 @@ impl Format {
     }
 }
 
+/// 時間の掛かる処理の進み具合を受け取り、途中で止めるための窓口（R-065）。
+#[derive(Clone, Copy)]
+pub struct Ctl<'a> {
+    /// 立てると、実行中の外部コマンドを止めて作りかけを消し、`ErrorKind::Interrupted` を返す。
+    pub cancel: &'a AtomicBool,
+    /// 進み具合（0〜1）。
+    pub report: &'a (dyn Fn(f32) + Sync),
+}
+
+static NEVER: AtomicBool = AtomicBool::new(false);
+
+impl Ctl<'_> {
+    /// 進み具合を受け取らず、止めもしない。
+    pub fn none() -> Ctl<'static> {
+        Ctl {
+            cancel: &NEVER,
+            report: &|_| {},
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// 止めたときのエラー。
+pub fn cancelled_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "キャンセルしました")
+}
+
 /// `path` を `format` で圧縮し、作ったアーカイブのパスを返す。
 pub fn compress(path: &Path, format: Format) -> io::Result<PathBuf> {
+    compress_with(path, format, Ctl::none())
+}
+
+/// [`compress`] の進み具合を知らせ、止められる版。
+pub fn compress_with(path: &Path, format: Format, ctl: Ctl) -> io::Result<PathBuf> {
     let parent = parent_of(path)?;
     let name = file_name(path)?;
     let is_dir = path.is_dir();
@@ -66,17 +104,29 @@ pub fn compress(path: &Path, format: Format) -> io::Result<PathBuf> {
         // フォルダは --keepParent でフォルダごと入れる。ファイルに付けると親フォルダまで入るので付けない
         Format::Zip => {
             let mut cmd = Command::new("/usr/bin/ditto");
-            cmd.args(["-c", "-k", "--sequesterRsrc"]);
+            cmd.args(["-V", "-c", "-k", "--sequesterRsrc"]);
             if is_dir {
                 cmd.arg("--keepParent");
             }
-            run(cmd.arg(path).arg(&dest))
+            run_tracked(
+                cmd.arg(path).arg(&dest),
+                Meter::bytes(tree_size(path)),
+                Some(&dest),
+                ctl,
+            )
         }
         // -ep1: 親フォルダまでのパスを含めない、-r: フォルダの中も入れる
-        Format::Rar => run(Command::new(tool("rar")?)
-            .args(["a", "-ep1", "-r", "-idq", "--"])
-            .arg(&dest)
-            .arg(path)),
+        Format::Rar => tool("rar").and_then(|rar| {
+            run_tracked(
+                Command::new(rar)
+                    .args(["a", "-ep1", "-r", "-idc", "--"])
+                    .arg(&dest)
+                    .arg(path),
+                Meter::Percent(0),
+                None,
+                ctl,
+            )
+        }),
     };
     finish(result, &dest)
 }
@@ -85,9 +135,14 @@ pub fn compress(path: &Path, format: Format) -> io::Result<PathBuf> {
 /// 中身が1項目でその名前が空いていれば、その項目をそのまま置く。
 /// そうでなければ、アーカイブと同じ名前（拡張子を除く）のフォルダにまとめる。
 pub fn extract(archive: &Path) -> io::Result<PathBuf> {
+    extract_with(archive, Ctl::none())
+}
+
+/// [`extract`] の進み具合を知らせ、止められる版。
+pub fn extract_with(archive: &Path, ctl: Ctl) -> io::Result<PathBuf> {
     let format = Format::of(archive).ok_or_else(|| io::Error::other("zip・rar ではありません"))?;
     let parent = parent_of(archive)?;
-    let tmp = extract_to_temp(archive, format, &parent)?;
+    let tmp = extract_to_temp(archive, format, &parent, ctl)?;
     let result = place_extracted(&tmp, archive, &parent);
     if tmp.exists() {
         let _ = std::fs::remove_dir_all(&tmp);
@@ -97,6 +152,11 @@ pub fn extract(archive: &Path) -> io::Result<PathBuf> {
 
 /// zip ↔ rar を変換し、作ったアーカイブのパスを返す。中身の構成はそのまま。
 pub fn convert(archive: &Path, to: Format) -> io::Result<PathBuf> {
+    convert_with(archive, to, Ctl::none())
+}
+
+/// [`convert`] の進み具合を知らせ、止められる版。解凍と圧縮で半分ずつとして数える。
+pub fn convert_with(archive: &Path, to: Format, ctl: Ctl) -> io::Result<PathBuf> {
     let from = Format::of(archive).ok_or_else(|| io::Error::other("zip・rar ではありません"))?;
     if from == to {
         return Err(io::Error::other(format!("既に {} です", to.label())));
@@ -108,19 +168,44 @@ pub fn convert(archive: &Path, to: Format) -> io::Result<PathBuf> {
             .map_or_else(|| format!("{name}{}", to.ext()), |t| t.with_ext(to.ext())),
     );
     ensure_free(&dest)?;
-    let tmp = extract_to_temp(archive, from, &parent)?;
+    let report = ctl.report;
+    let first = |x: f32| report(0.5 * x);
+    let tmp = extract_to_temp(
+        archive,
+        from,
+        &parent,
+        Ctl {
+            cancel: ctl.cancel,
+            report: &first,
+        },
+    )?;
+    let second = |x: f32| report(0.5 + 0.5 * x);
+    let ctl = Ctl {
+        cancel: ctl.cancel,
+        report: &second,
+    };
     let result = (|| {
         let entries = top_entries(&tmp)?;
         match to {
             // フォルダを --keepParent なしで渡すと、中身だけが入る
-            Format::Zip => run(Command::new("/usr/bin/ditto")
-                .args(["-c", "-k", "--sequesterRsrc"])
-                .arg(&tmp)
-                .arg(&dest)),
-            Format::Rar => run(Command::new(tool("rar")?)
-                .args(["a", "-ep1", "-r", "-idq", "--"])
-                .arg(&dest)
-                .args(&entries)),
+            Format::Zip => run_tracked(
+                Command::new("/usr/bin/ditto")
+                    .args(["-V", "-c", "-k", "--sequesterRsrc"])
+                    .arg(&tmp)
+                    .arg(&dest),
+                Meter::bytes(tree_size(&tmp)),
+                Some(&dest),
+                ctl,
+            ),
+            Format::Rar => run_tracked(
+                Command::new(tool("rar")?)
+                    .args(["a", "-ep1", "-r", "-idc", "--"])
+                    .arg(&dest)
+                    .args(&entries),
+                Meter::Percent(0),
+                None,
+                ctl,
+            ),
         }
     })();
     let _ = std::fs::remove_dir_all(&tmp);
@@ -128,7 +213,7 @@ pub fn convert(archive: &Path, to: Format) -> io::Result<PathBuf> {
 }
 
 /// 隠しの作業フォルダに展開する。作業フォルダは `.` で始まるので一覧や検索には出ない。
-fn extract_to_temp(archive: &Path, format: Format, parent: &Path) -> io::Result<PathBuf> {
+fn extract_to_temp(archive: &Path, format: Format, parent: &Path, ctl: Ctl) -> io::Result<PathBuf> {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let tmp = parent.join(format!(
         ".fc-extract-{}-{}",
@@ -137,19 +222,29 @@ fn extract_to_temp(archive: &Path, format: Format, parent: &Path) -> io::Result<
     ));
     std::fs::create_dir(&tmp)?;
     let result = match format {
-        Format::Zip => run(Command::new("/usr/bin/ditto")
-            .args(["-x", "-k"])
-            .arg(archive)
-            .arg(&tmp)),
+        Format::Zip => run_tracked(
+            Command::new("/usr/bin/ditto")
+                .args(["-V", "-x", "-k"])
+                .arg(archive)
+                .arg(&tmp),
+            Meter::bytes(zip_uncompressed_size(archive).unwrap_or(0)),
+            Some(&tmp),
+            ctl,
+        ),
         // -o-: 上書きしない、-p-: パスワードを尋ねない（暗号化されていれば失敗する）
         Format::Rar => {
             let mut dest = tmp.clone().into_os_string();
             dest.push("/");
             tool("unrar").and_then(|u| {
-                run(Command::new(u)
-                    .args(["x", "-o-", "-p-", "-idq", "--"])
-                    .arg(archive)
-                    .arg(dest))
+                run_tracked(
+                    Command::new(u)
+                        .args(["x", "-o-", "-p-", "-idc", "--"])
+                        .arg(archive)
+                        .arg(dest),
+                    Meter::Percent(0),
+                    None,
+                    ctl,
+                )
             })
         }
     };
@@ -225,27 +320,192 @@ fn tool(name: &str) -> io::Result<PathBuf> {
         })
 }
 
-fn run(cmd: &mut Command) -> io::Result<()> {
-    let out = cmd
+/// 外部コマンドの出力から進み具合を読む方法。
+enum Meter {
+    /// `ditto -V` が1項目ごとに出す「N bytes for 名前」を足し、全体の大きさで割る。
+    Bytes { total: u64, done: u64 },
+    /// rar・unrar が出す全体の百分率（「 45%」）。
+    Percent(u32),
+}
+
+impl Meter {
+    fn bytes(total: u64) -> Self {
+        Self::Bytes { total, done: 0 }
+    }
+
+    /// 出力の1区切り（改行・復帰・後退で区切る）を読む。進み具合の行なら `true`。
+    fn feed(&mut self, token: &str) -> bool {
+        let t = token.trim();
+        match self {
+            Self::Bytes { done, .. } => {
+                if let Some((n, _)) = t.split_once(" bytes for ")
+                    && let Ok(n) = n.trim().parse::<u64>()
+                {
+                    *done += n;
+                    return true;
+                }
+                t.starts_with(">>> ") || t.starts_with("copying file")
+            }
+            Self::Percent(p) => match t.strip_suffix('%').map(|n| n.trim().parse::<u32>()) {
+                Some(Ok(n)) => {
+                    *p = (*p).max(n.min(100));
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// 出来上がった出力の大きさ（`written`）も手掛かりにした進み具合。ditto は1項目を終えるまで何も
+    /// 出さないので、大きなファイルの途中は出力の大きさで見積もる（圧縮済みの中身なら、ほぼ正確）。
+    fn estimate(&self, written: u64) -> f32 {
+        match *self {
+            Self::Bytes { total, .. } if total > 0 => self
+                .fraction()
+                .max((written as f64 / total as f64).min(0.99) as f32),
+            _ => self.fraction(),
+        }
+    }
+
+    fn fraction(&self) -> f32 {
+        match *self {
+            // 付属情報（._ の項目）の分だけ合計を超えることがあるので、終わるまでは 99% で止める
+            Self::Bytes { total: 0, .. } => 0.0,
+            Self::Bytes { total, done } => (done as f64 / total as f64).min(0.99) as f32,
+            Self::Percent(p) => (p as f32 / 100.0).min(0.99),
+        }
+    }
+}
+
+/// 外部コマンドを動かし、出力から進み具合を知らせる。`watch` は出来ていく出力（アーカイブか展開先）で、
+/// その大きさも進み具合の見積もりに使う。止める旗が立てば、コマンドを終わらせて
+/// `Interrupted` を返す（作りかけは呼び出し側が消す）。
+fn run_tracked(cmd: &mut Command, meter: Meter, watch: Option<&Path>, ctl: Ctl) -> io::Result<()> {
+    if ctl.cancelled() {
+        return Err(cancelled_error());
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()?;
-    if out.status.success() {
+        .spawn()?;
+    let meter = Mutex::new(meter);
+    let last_error = Mutex::new(String::new());
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let status = std::thread::scope(|s| {
+        let read = |pipe: Option<Box<dyn Read + Send>>, is_err: bool| {
+            let (meter, last_error) = (&meter, &last_error);
+            move || {
+                let Some(mut pipe) = pipe else { return };
+                let mut buf = [0u8; 4096];
+                let mut pending = Vec::new();
+                let handle = |token: &[u8]| {
+                    let text = String::from_utf8_lossy(token);
+                    let progress = meter.lock().map(|mut m| m.feed(&text)).unwrap_or(false);
+                    if is_err
+                        && !progress
+                        && !text.trim().is_empty()
+                        && let Ok(mut e) = last_error.lock()
+                    {
+                        *e = text.trim().to_owned();
+                    }
+                };
+                while let Ok(n) = pipe.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    for &b in &buf[..n] {
+                        if matches!(b, b'\n' | b'\r' | 8) {
+                            handle(&pending);
+                            pending.clear();
+                        } else {
+                            pending.push(b);
+                        }
+                    }
+                }
+                handle(&pending);
+            }
+        };
+        s.spawn(read(
+            stdout.map(|p| Box::new(p) as Box<dyn Read + Send>),
+            false,
+        ));
+        s.spawn(read(
+            stderr.map(|p| Box::new(p) as Box<dyn Read + Send>),
+            true,
+        ));
+        let mut written = 0;
+        for tick in 0u32.. {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            if ctl.cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            // 出力の大きさは数えるのに手間が掛かることがあるので、0.25 秒ごとに見る
+            if let Some(w) = watch
+                && tick % 5 == 0
+            {
+                written = tree_size(w);
+            }
+            if let Ok(m) = meter.lock() {
+                (ctl.report)(m.estimate(written));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        unreachable!()
+    });
+    let status: Option<std::process::ExitStatus> = match status {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = child.kill();
+            return Err(e);
+        }
+    };
+    let Some(status) = status else {
+        return Err(cancelled_error());
+    };
+    if status.success() {
+        (ctl.report)(1.0);
         Ok(())
     } else {
-        let msg = String::from_utf8_lossy(&out.stderr)
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("")
-            .to_owned();
+        let msg = last_error.into_inner().unwrap_or_default();
         Err(io::Error::other(if msg.is_empty() {
-            format!("失敗しました（{}）", out.status)
+            format!("失敗しました（{status}）")
         } else {
             msg
         }))
     }
+}
+
+/// フォルダの中身（またはファイル）の大きさの合計。シンボリックリンクはたどらない。
+fn tree_size(path: &Path) -> u64 {
+    let Ok(meta) = path.symlink_metadata() else {
+        return 0;
+    };
+    if meta.is_dir() {
+        std::fs::read_dir(path)
+            .map(|rd| rd.flatten().map(|e| tree_size(&e.path())).sum())
+            .unwrap_or(0)
+    } else {
+        meta.len()
+    }
+}
+
+/// zip の中身を展開したときの大きさ（`zipinfo -t` の「N bytes uncompressed」）。
+fn zip_uncompressed_size(archive: &Path) -> Option<u64> {
+    let out = Command::new("/usr/bin/zipinfo")
+        .arg("-t")
+        .arg(archive)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (head, _) = text.split_once(" bytes uncompressed")?;
+    head.rsplit(", ").next()?.trim().parse().ok()
 }
 
 /// 失敗したら作りかけの出力を消す。
@@ -346,6 +606,60 @@ mod tests {
                 .all(|e| !e.file_name().to_string_lossy().starts_with(".fc-extract"))
         );
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn progress_and_cancel() {
+        let d = workdir("ctl");
+        fs::create_dir_all(d.join("束")).unwrap();
+        fs::write(d.join("束/a.bin"), vec![7u8; 2_000_000]).unwrap();
+        fs::write(d.join("束/b.txt"), "b").unwrap();
+        // 進み具合は 0〜1 で増えていき、最後は 1
+        let seen = Mutex::new(Vec::new());
+        let report = |f: f32| seen.lock().unwrap().push(f);
+        let flag = AtomicBool::new(false);
+        let ctl = Ctl {
+            cancel: &flag,
+            report: &report,
+        };
+        let z = compress_with(&d.join("束"), Format::Zip, ctl).unwrap();
+        let v = seen.lock().unwrap().clone();
+        assert_eq!(v.last(), Some(&1.0));
+        assert!(v.windows(2).all(|w| w[0] <= w[1]) && v.iter().all(|f| (0.0..=1.0).contains(f)));
+        fs::remove_dir_all(d.join("束")).unwrap();
+        // 止めると Interrupted になり、作りかけも作業フォルダも残らない
+        flag.store(true, Ordering::Relaxed);
+        let e = extract_with(&z, ctl).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+        fs::write(d.join("c.txt"), "c").unwrap();
+        let e = compress_with(&d.join("c.txt"), Format::Zip, ctl).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+        fs::remove_file(d.join("c.txt")).unwrap();
+        let names: Vec<String> = fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["束.zip"]);
+        // zip の展開後の大きさを読める
+        assert!(zip_uncompressed_size(&z).unwrap() >= 2_000_001);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn meter_reads_tool_output() {
+        let mut m = Meter::bytes(200);
+        assert!(m.feed("100 bytes for ./a/b.txt"));
+        assert!(m.feed(">>> Copying a"));
+        assert!(!m.feed("ditto: error"));
+        assert!((m.fraction() - 0.5).abs() < 1e-6);
+        assert!((m.estimate(150) - 0.75).abs() < 1e-6);
+        assert!((m.estimate(10) - 0.5).abs() < 1e-6);
+        let mut p = Meter::Percent(0);
+        assert!(p.feed(" 45%"));
+        assert!(p.feed("  6%")); // 戻っても下げない
+        assert!(!p.feed("Adding    a.bin"));
+        assert!((p.fraction() - 0.45).abs() < 1e-6);
     }
 
     #[test]

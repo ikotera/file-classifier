@@ -10,8 +10,9 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, hsla, prelude::FluentBuilder, px,
 };
 
+use crate::rename_editor::BlockDrag;
 use crate::theme::Theme;
-use crate::workspace::{Confirm, DIALOG_CONTEXT, Dialog, Dismiss, Workspace};
+use crate::workspace::{Confirm, DIALOG_CONTEXT, Dialog, Dismiss, RestoreBlock, Workspace};
 
 /// 確認画面に並べる件数の上限（多すぎると描画が重くなるため。件数は別に表示する）。
 const MAX_PREVIEW_ROWS: usize = 300;
@@ -74,6 +75,8 @@ impl Workspace {
                     gpui::MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.end_drag(cx)),
                 )
+                // 名前の変更画面のブロックを画面の外へ落とすと消す（R-068）
+                .on_drop(cx.listener(|this, d: &BlockDrag, _, cx| this.remove_block(d.ix, cx)))
                 .child(
                     div()
                         .key_context(DIALOG_CONTEXT)
@@ -84,6 +87,11 @@ impl Workspace {
                         .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                             this.close_dialog(window, cx)
                         }))
+                        .on_action(
+                            cx.listener(|this, _: &RestoreBlock, _, cx| this.restore_block(cx)),
+                        )
+                        // 画面の中（ブロックの外）に落としたときは何もしない
+                        .on_drop(cx.listener(|_, _: &BlockDrag, _, _| {}))
                         .w(px(if rename { 820.0 } else { 680.0 }))
                         // 名前の変更画面は題名のドラッグで動かせる（R-062）
                         .relative()
