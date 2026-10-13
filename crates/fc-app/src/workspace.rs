@@ -65,7 +65,8 @@ actions!(
         ViewIcons,
         ToggleHidden,
         RebuildIndex,
-        OpenSettings
+        OpenSettings,
+        ShowVersion
     ]
 );
 
@@ -2526,6 +2527,13 @@ impl Render for Workspace {
                 this.set_view_mode(crate::icon_view::ViewMode::Icons, cx)
             }))
             .on_action(cx.listener(|this, _: &CancelJob, _, cx| this.cancel_job(cx)))
+            .on_action(cx.listener(|this, _: &ShowVersion, _, cx| {
+                this.set_message(
+                    format!("file-classifier {}", env!("CARGO_PKG_VERSION")),
+                    false,
+                    cx,
+                )
+            }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.job.is_some() {
                     this.cancel_job(cx);

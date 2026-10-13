@@ -35,8 +35,10 @@ actions!(fc_app, [Quit]);
 fn main() {
     install_panic_log();
     let started = Instant::now();
+    // Finder から起動したときに付くことがある `-psn_…` は、フォルダの指定ではない
     let start_dir = std::env::args_os()
-        .nth(1)
+        .skip(1)
+        .find(|a| !a.to_string_lossy().starts_with("-psn_"))
         .map(PathBuf::from)
         .and_then(|p| std::path::absolute(p).ok())
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
@@ -72,6 +74,8 @@ fn main() {
                 Menu {
                     name: "file-classifier".into(),
                     items: vec![
+                        MenuItem::action("file-classifier について", workspace::ShowVersion),
+                        MenuItem::separator(),
                         MenuItem::action("設定…", workspace::OpenSettings),
                         MenuItem::separator(),
                         MenuItem::action("終了", Quit),
@@ -114,6 +118,10 @@ fn main() {
                     let ws =
                         cx.new(|cx| Workspace::new(start_dir, config, vocab, data, window, cx));
                     measure(started, "workspace built");
+                    // 起動直後からキー操作とメニューが効くよう、最初の描画の後で一覧にフォーカスを置く
+                    // （描画前に置いたフォーカスは、一覧がまだ無いので外れてしまう）
+                    let focus = ws.read(cx).focus.clone();
+                    window.defer(cx, move |window, _| window.focus(&focus));
                     ws
                 },
             );

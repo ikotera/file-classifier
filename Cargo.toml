@@ -5,7 +5,7 @@ members = ["crates/fc-core", "crates/fc-mac", "crates/fc-cli", "crates/fc-app"]
 default-members = ["crates/fc-core", "crates/fc-mac", "crates/fc-cli"]
 
 [workspace.package]
-version = "0.0.1"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
