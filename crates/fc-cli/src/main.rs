@@ -203,15 +203,19 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
             },
             AutoAction::Status { dir } => {
                 let dir = absolute(dir)?;
-                match autotag::auto_tag_of(&dir) {
-                    Some(tag) => println!(
-                        "{}: 自動タグのフォルダ（直下のファイルに {tag} を付ける）",
+                let tags = autotag::auto_tags_of(&dir);
+                if tags.is_empty() {
+                    println!(
+                        "{}: 自動タグのフォルダではありません（タグの付いたフォルダが対象）",
                         dir.display()
-                    ),
-                    None => println!(
-                        "{}: 自動タグのフォルダではありません（タグが1つだけのフォルダが対象）",
-                        dir.display()
-                    ),
+                    );
+                } else {
+                    let list: Vec<&str> = tags.iter().map(|t| t.as_str()).collect();
+                    println!(
+                        "{}: 自動タグのフォルダ（直下のファイルに {} を付ける）",
+                        dir.display(),
+                        list.join(", ")
+                    );
                 }
                 return Ok(ExitCode::SUCCESS);
             }

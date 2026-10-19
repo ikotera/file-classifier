@@ -1,11 +1,13 @@
 //! フォルダ単位の自動タグ（R-010、R-027、Q10）。
 //!
-//! タグが1つだけ付いたフォルダ（`仕事{wk}`）は自動タグのフォルダで、そのタグを直下のファイル名に
-//! 書き込む。付けるのは、アプリでそのフォルダへ移したとき、フォルダにタグを付けたとき（確認画面で提案）、
+//! タグの付いたフォルダ（`仕事{wk}`、`amgen{ag_wk}`）は自動タグのフォルダで、その全てのタグを直下の
+//! ファイル名に書き込む（R-086。以前はタグが1つだけのフォルダに限っていた）。付けるのは、アプリで
+//! そのフォルダへ移したとき、フォルダにタグを付けたとき（確認画面で提案）、
 //! 手動で継承したとき。サブフォルダやその中のファイルへは自動では付けず、継承の範囲（[`InheritScope`]）を
 //! 選んで付ける（R-043〜R-046）。
 //!
-//! 自動タグのフォルダの名前（タグを除いた部分。上の例では「仕事」）は、そのタグの別名として扱う。
+//! タグが1つだけのフォルダの名前（タグを除いた部分。上の例では「仕事」）は、そのタグの別名として扱う
+//! （タグが複数のフォルダの名前は、どのタグの別名とも決められないので扱わない）。
 //! 同じタグに異なるフォルダ名があると混乱するため、[`FolderAliases::conflicts`] で検出して変更を促す（R-028）。
 //!
 //! ファイルを自動タグのフォルダから外へ移しても、付いたタグは外さない（Q6: 想定どおり）。
@@ -17,23 +19,22 @@ use crate::exclude::Exclusions;
 use crate::filename::TaggedName;
 use crate::tag::TagName;
 
-/// フォルダが自動タグのフォルダなら、そのタグ（フォルダ名のタグがちょうど1つのとき）。
-pub fn auto_tag_of(dir: &Path) -> Option<TagName> {
-    let name = dir.file_name()?.to_str()?;
-    let parsed = TaggedName::parse(name, true)?;
-    match parsed.tags.as_slice() {
-        [tag] => Some(tag.clone()),
-        _ => None,
-    }
+/// フォルダの自動タグ（フォルダ名に付いている全てのタグ）。タグが無ければ空（自動タグのフォルダではない）。
+pub fn auto_tags_of(dir: &Path) -> Vec<TagName> {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|name| TaggedName::parse(name, true))
+        .map(|parsed| parsed.tags)
+        .unwrap_or_default()
 }
 
 pub fn is_enabled(dir: &Path) -> bool {
-    auto_tag_of(dir).is_some()
+    !auto_tags_of(dir).is_empty()
 }
 
 /// `dir` の直下に置かれるファイルに付くべきタグ（自動タグのフォルダでなければ空）。
 pub fn tags_for_contents_of(dir: &Path) -> Vec<TagName> {
-    auto_tag_of(dir).into_iter().collect()
+    auto_tags_of(dir)
 }
 
 /// `dir` の直下のファイル（フォルダと隠しファイルは含まない）。
@@ -214,11 +215,15 @@ mod tests {
 
     #[test]
     fn auto_tag_needs_exactly_one_tag() {
-        assert_eq!(auto_tag_of(Path::new("/x/仕事{wk}")), Some(t("wk")));
-        assert_eq!(auto_tag_of(Path::new("/x/仕事")), None);
-        assert_eq!(auto_tag_of(Path::new("/x/仕事{wk_tx}")), None);
+        assert_eq!(auto_tags_of(Path::new("/x/仕事{wk}")), [t("wk")]);
+        assert!(auto_tags_of(Path::new("/x/仕事")).is_empty());
+        // タグが複数のフォルダも自動タグのフォルダ（R-086）
+        assert_eq!(
+            auto_tags_of(Path::new("/x/仕事{wk_tx}")),
+            [t("wk"), t("tx")]
+        );
         // 旧形式のタグはタグとして認めない（Q9）
-        assert_eq!(auto_tag_of(Path::new("/x/work{work}")), None);
+        assert!(auto_tags_of(Path::new("/x/work{work}")).is_empty());
         assert_eq!(
             tags_for_contents_of(Path::new("/x/税金{tx}")),
             vec![t("tx")]
@@ -232,7 +237,7 @@ mod tests {
         a.add_folder(Path::new("/a/仕事{wk}"));
         a.add_folder(Path::new("/b/仕事{wk}")); // 同じ名前とタグの組は何個あってもよい
         a.add_folder(Path::new("/c/税金{tx}"));
-        a.add_folder(Path::new("/d/両方{wk_tx}")); // タグが2つなら自動タグではない
+        a.add_folder(Path::new("/d/両方{wk_tx}")); // タグが2つならフォルダ名を別名にしない
         assert_eq!(a.label(&t("wk")), Some("仕事"));
         assert_eq!(a.tag_for("税金"), Some(t("tx")));
         assert!(a.conflicts().is_empty());

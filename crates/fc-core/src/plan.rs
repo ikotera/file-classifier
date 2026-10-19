@@ -116,8 +116,10 @@ pub enum SkipReason {
     DuplicateTarget,
     /// フォルダを自分の中へ移そうとしている。
     IntoItself,
-    /// 自動タグのフォルダ（タグが1つだけのフォルダ）ではない。
+    /// 自動タグのフォルダ（タグの付いたフォルダ）ではない。
     NotAutoTag,
+    /// ロックされている（Finder の「ロック」など、変更できない印が付いている。R-087）。
+    Locked,
 }
 
 impl fmt::Display for SkipReason {
@@ -130,7 +132,11 @@ impl fmt::Display for SkipReason {
             Self::Collision => write!(f, "同じ名前のファイルが既にあります"),
             Self::DuplicateTarget => write!(f, "他の項目と変更後の名前が重なります"),
             Self::IntoItself => write!(f, "フォルダを自分の中へは移せません"),
-            Self::NotAutoTag => write!(f, "タグが1つだけのフォルダ（名前{{tg}}）ではありません"),
+            Self::NotAutoTag => write!(f, "タグの付いたフォルダ（名前{{tg}}）ではありません"),
+            Self::Locked => write!(
+                f,
+                "ロックされています（Finder の「情報を見る」でロックを外せます）"
+            ),
         }
     }
 }
@@ -258,16 +264,18 @@ impl<'a> Planner<'a> {
         if let Some(reason) = self.exclusions.check(dir) {
             return draft.skip(dir, dir, SkipReason::Excluded(reason));
         }
-        let Some(tag) = autotag::auto_tag_of(dir) else {
+        // フォルダの全てのタグを継承する（R-086）
+        let tags = autotag::auto_tags_of(dir);
+        if tags.is_empty() {
             return draft.skip(dir, dir, SkipReason::NotAutoTag);
-        };
+        }
         // 深い物から順に並んでいるので、フォルダの名前を変える前に中の項目の名前が変わる
         for (path, is_dir) in autotag::inherit_targets(dir, scope, &mut self.exclusions) {
             if is_dir {
-                let tag = tag.clone();
-                self.retag(draft, &path, |cur| cur.push(tag));
+                let tags = tags.clone();
+                self.retag(draft, &path, |cur| cur.extend(tags));
             } else {
-                self.add_auto_tags(draft, &path, None, std::slice::from_ref(&tag));
+                self.add_auto_tags(draft, &path, None, &tags);
             }
         }
     }
@@ -316,6 +324,21 @@ impl<'a> Planner<'a> {
     }
 }
 
+/// ロックされているか（ユーザーかシステムの「変更不可」「追記のみ」の印。Finder の「ロック」は `uchg`）。
+#[cfg(target_os = "macos")]
+fn is_locked(path: &Path) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    // UF_IMMUTABLE・UF_APPEND・SF_IMMUTABLE・SF_APPEND（sys/stat.h）
+    const LOCK_FLAGS: u32 = 0x0000_0002 | 0x0000_0004 | 0x0002_0000 | 0x0004_0000;
+    path.symlink_metadata()
+        .is_ok_and(|m| m.st_flags() & LOCK_FLAGS != 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_locked(_: &Path) -> bool {
+    false
+}
+
 fn sibling(path: &Path, name: &str) -> PathBuf {
     path.with_file_name(name)
 }
@@ -360,6 +383,12 @@ impl Draft {
             Some(SkipReason::InvalidName)
         } else if collision {
             Some(SkipReason::Collision)
+        } else if is_locked(from)
+            || from.parent().is_some_and(is_locked)
+            || to.parent().is_some_and(is_locked)
+        {
+            // 項目自体か、名前を書き換えるフォルダがロックされていると、macOS が変更を拒む（R-087）
+            Some(SkipReason::Locked)
         } else {
             None
         };
@@ -604,6 +633,87 @@ mod tests {
     }
 
     #[test]
+    fn apply_auto_tags_from_multi_tag_folder() {
+        // タグが複数のフォルダは、全てのタグを継承する（R-086）
+        let tmp = tempdir();
+        let r = tmp.path();
+        let dir = r.join("amgen{ag_wk}");
+        fs::create_dir_all(dir.join("入社")).unwrap();
+        fs::write(dir.join("契約.pdf"), "").unwrap();
+        fs::write(dir.join("メモ{wk}.txt"), "").unwrap();
+        fs::write(dir.join("入社/書類.pdf"), "").unwrap();
+        let p = plan(
+            r,
+            Request::ApplyAutoTags {
+                dirs: vec![dir.clone()],
+                scope: InheritScope::Everything,
+            },
+        );
+        assert_eq!(
+            names(&p),
+            [
+                ("書類.pdf".into(), "書類{ag_wk}.pdf".into()),
+                ("メモ{wk}.txt".into(), "メモ{ag_wk}.txt".into()),
+                ("入社".into(), "入社{ag_wk}".into()),
+                ("契約.pdf".into(), "契約{ag_wk}.pdf".into()),
+            ]
+        );
+        // 移したファイルにも全てのタグが付く
+        fs::write(r.join("外.txt"), "").unwrap();
+        let p = plan(
+            r,
+            Request::Move {
+                targets: vec![r.join("外.txt")],
+                dest: dir.clone(),
+            },
+        );
+        assert_eq!(names(&p), [("外.txt".into(), "外{ag_wk}.txt".into())]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn locked_items_are_skipped() {
+        // Finder の「ロック」（uchg）の付いたファイルは、実行前に理由を示して外す（R-087）
+        let tmp = tempdir();
+        let r = tmp.path();
+        let dir = r.join("work{wk}");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("locked.pdf"), "").unwrap();
+        fs::write(dir.join("free.pdf"), "").unwrap();
+        let chflags = |flag: &str| {
+            assert!(
+                std::process::Command::new("chflags")
+                    .arg(flag)
+                    .arg(dir.join("locked.pdf"))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        chflags("uchg");
+        let p = plan(
+            r,
+            Request::ApplyAutoTags {
+                dirs: vec![dir.clone()],
+                scope: InheritScope::Files,
+            },
+        );
+        let locked = p
+            .items
+            .iter()
+            .find(|i| i.from.ends_with("locked.pdf"))
+            .unwrap();
+        assert_eq!(locked.skip, Some(SkipReason::Locked));
+        let free = p
+            .items
+            .iter()
+            .find(|i| i.from.ends_with("free.pdf"))
+            .unwrap();
+        assert!(free.is_ready());
+        chflags("nouchg");
+    }
+
+    #[test]
     fn apply_auto_tags_direct_and_recursive() {
         let tmp = tempdir();
         let r = tmp.path();
@@ -633,7 +743,7 @@ mod tests {
             ]
         );
         assert_eq!(p.unchanged, 1);
-        // タグが1つでないフォルダは対象外
+        // タグの無いフォルダは対象外
         fs::create_dir(r.join("普通")).unwrap();
         let p = plan(
             r,

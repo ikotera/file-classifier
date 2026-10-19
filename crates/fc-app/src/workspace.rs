@@ -1032,7 +1032,7 @@ impl Workspace {
         };
         self.reload(renames, cx);
         if !retagged.is_empty() {
-            // フォルダのタグが1つになった（自動タグのフォルダになった・タグが変わった）ら、
+            // フォルダのタグが変わった（自動タグのフォルダになった・タグが増えた・減った）ら、
             // 直下のファイルへの付与を確認画面で提案する（R-027）
             self.request(
                 Request::ApplyAutoTags {

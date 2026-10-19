@@ -158,7 +158,7 @@ mod tests {
         assert!(list[2].is_dir());
         assert_eq!(list[2].size, None);
         assert_eq!(list[2].tags[0].as_str(), "pj");
-        // タグが1つだけのフォルダは自動タグのフォルダ
+        // タグの付いたフォルダは自動タグのフォルダ（R-086）
         assert!(list[2].auto_tag);
         let e = entry_for(&r.join("b{iv_y26}.pdf")).unwrap();
         assert_eq!(
