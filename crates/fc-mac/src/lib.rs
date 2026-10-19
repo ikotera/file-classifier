@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod finder_ext;
 pub mod icons;
+pub mod trash;
 pub mod window;
 
 use std::io;

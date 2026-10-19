@@ -32,6 +32,9 @@ pub struct Config {
     /// 右ペインにフォルダの合計サイズを表示するか（R-018）。中を全て数えるため、
     /// ネットワーク越しの共有では重くなりうる。
     pub folder_sizes: bool,
+    /// ゴミ箱を持たない場所（ネットワークドライブなど）で、ゴミ箱の代わりに使うフォルダの名前（R-076）。
+    /// そのボリュームのルートに置き、無ければ作る。
+    pub network_trash: String,
 }
 
 impl Default for Config {
@@ -42,6 +45,7 @@ impl Default for Config {
             batch_size: None,
             windows_roots: Vec::new(),
             folder_sizes: true,
+            network_trash: "ゴミ箱".to_owned(),
         }
     }
 }

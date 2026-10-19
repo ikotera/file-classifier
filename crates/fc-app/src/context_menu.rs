@@ -148,6 +148,7 @@ impl Workspace {
         let (permille, cancel) = (job.permille.clone(), job.cancel.clone());
         self.start_job(job, window, cx);
         let journal = self.journal.clone();
+        let trash_folder = self.config.network_trash.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -180,11 +181,12 @@ impl Workspace {
                         }
                         made.push((path, r.map_err(|e| e.to_string())));
                     }
-                    // 出来上がった物があるときだけ、元をゴミ箱へ移す
+                    // 出来上がった物があるときだけ、元をゴミ箱へ移す（ネットワークドライブではゴミ箱フォルダへ。R-077）
                     let results = made
                         .into_iter()
                         .map(|(path, m)| {
-                            let trashed = m.and_then(|_| fc_mac::move_to_trash(&path));
+                            let trashed =
+                                m.and_then(|_| fc_mac::trash::trash(&path, &trash_folder));
                             (path, trashed)
                         })
                         .collect();

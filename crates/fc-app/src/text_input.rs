@@ -6,11 +6,11 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle,
+    Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -75,6 +75,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// 横に送った量。内容が欄より長いとき、カーソルが見えるように左へずらす（R-071）。
+    scroll_x: Pixels,
     is_selecting: bool,
     /// 文字色・プレースホルダー色・カーソル色・選択範囲の色。
     pub colors: (Hsla, Hsla, Hsla, Hsla),
@@ -93,6 +95,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.),
             is_selecting: false,
             colors: (
                 gpui::black(),
@@ -259,7 +262,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -463,15 +466,10 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        let left = bounds.left() - self.scroll_x;
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
+            point(left + last_layout.x_for_index(range.start), bounds.top()),
+            point(left + last_layout.x_for_index(range.end), bounds.bottom()),
         ))
     }
 
@@ -483,7 +481,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        let utf8_index = last_layout.index_for_x(line_point.x + self.scroll_x)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -494,6 +492,8 @@ struct TextElement {
 
 struct PrepaintState {
     line: Option<ShapedLine>,
+    /// 横に送る量（[`TextInput::scroll_x`]）。
+    scroll: Pixels,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
@@ -592,12 +592,14 @@ impl Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
         let cursor_pos = line.x_for_index(cursor);
+        let scroll = scroll_for(input.scroll_x, cursor_pos, line.width, bounds.size.width);
+        let left = bounds.left() - scroll;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(left + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
                     cursor_color,
@@ -607,14 +609,8 @@ impl Element for TextElement {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
+                        point(left + line.x_for_index(selected_range.start), bounds.top()),
+                        point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
                     selection_color,
                 )),
@@ -623,6 +619,7 @@ impl Element for TextElement {
         };
         PrepaintState {
             line: Some(line),
+            scroll,
             cursor,
             selection,
         }
@@ -644,22 +641,28 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection)
-        }
         let Some(line) = prepaint.line.take() else {
             return;
         };
-        // 描画の失敗は表示が欠けるだけなので無視する
-        let _ = line.paint(bounds.origin, window.line_height(), window, cx);
-        if focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
-        }
+        let scroll = prepaint.scroll;
+        // 横に送ったとき、欄の外にはみ出した文字は描かない
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection)
+            }
+            // 描画の失敗は表示が欠けるだけなので無視する
+            let origin = point(bounds.left() - scroll, bounds.top());
+            let _ = line.paint(origin, window.line_height(), window, cx);
+            if focus_handle.is_focused(window)
+                && let Some(cursor) = prepaint.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        });
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_x = scroll;
         });
     }
 }
@@ -701,9 +704,40 @@ impl Focusable for TextInput {
     }
 }
 
+/// 横に送る量。内容が欄に収まれば 0。収まらなければ、前の量からなるべく動かさずに、カーソルが欄の中に
+/// 見えるようにする（右端には カーソルの幅の分だけ余白を取る）。
+fn scroll_for(previous: Pixels, cursor: Pixels, line_width: Pixels, width: Pixels) -> Pixels {
+    let margin = px(2.);
+    if line_width + margin <= width {
+        return px(0.);
+    }
+    let mut scroll = previous;
+    if cursor - scroll > width - margin {
+        scroll = cursor - width + margin;
+    }
+    if cursor < scroll {
+        scroll = cursor;
+    }
+    scroll.min(line_width + margin - width).max(px(0.))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolls_to_keep_cursor_visible() {
+        // 収まるなら送らない
+        assert_eq!(scroll_for(px(30.), px(50.), px(80.), px(100.)), px(0.));
+        // 右端を越えたカーソルが見えるだけ送る
+        assert_eq!(scroll_for(px(0.), px(250.), px(300.), px(100.)), px(152.));
+        // 見えている間は動かさない
+        assert_eq!(scroll_for(px(152.), px(200.), px(300.), px(100.)), px(152.));
+        // 左端より前に戻ったら、カーソルの位置まで戻す
+        assert_eq!(scroll_for(px(152.), px(40.), px(300.), px(100.)), px(40.));
+        // 末尾より先には送らない（文字を消して短くなったとき）
+        assert_eq!(scroll_for(px(250.), px(120.), px(150.), px(100.)), px(52.));
+    }
 
     #[test]
     fn marked_selection_is_relative_to_inserted_text() {

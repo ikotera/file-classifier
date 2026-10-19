@@ -1244,6 +1244,7 @@ impl Workspace {
     // ---- 名前変更（R-005）とゴミ箱 ----
 
     /// 選択中の項目をゴミ箱へ移す。確認はせず、⌘Z で戻せるようにジャーナルに記録する。
+    /// ゴミ箱を持たない場所では、ボリュームのルートのゴミ箱フォルダへ移す（R-076）。
     pub(crate) fn trash(&mut self, _: &Trash, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.selected_paths();
         if targets.is_empty() || self.busy || self.dialog.is_some() {
@@ -1251,13 +1252,15 @@ impl Workspace {
         }
         self.busy = true;
         let journal = self.journal.clone();
+        let trash_folder = self.config.network_trash.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let description = format!("ゴミ箱へ移動（{} 件）", targets.len());
+                    // ゴミ箱の無いネットワークドライブでは、ボリュームのルートのゴミ箱フォルダへ（R-076）
                     let results = targets.into_iter().map(|p| {
-                        let r = fc_mac::move_to_trash(&p);
+                        let r = fc_mac::trash::trash(&p, &trash_folder);
                         (p, r)
                     });
                     exec::record_external(&journal, &description, results.collect())
@@ -2785,55 +2788,6 @@ fn format_time(time: Option<SystemTime>) -> String {
     )
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn map_paths() {
-        let renames = vec![(PathBuf::from("/a/b"), PathBuf::from("/a/b{x}"))];
-        assert_eq!(
-            map_path(Path::new("/a/b"), &renames),
-            PathBuf::from("/a/b{x}")
-        );
-        assert_eq!(
-            map_path(Path::new("/a/b/c"), &renames),
-            PathBuf::from("/a/b{x}/c")
-        );
-        assert_eq!(
-            map_path(Path::new("/a/bc"), &renames),
-            PathBuf::from("/a/bc")
-        );
-        // 中の項目、フォルダの順に変えたとき
-        let renames = vec![
-            (PathBuf::from("/a/b/c"), PathBuf::from("/a/b/c{x}")),
-            (PathBuf::from("/a/b"), PathBuf::from("/a/b{x}")),
-        ];
-        assert_eq!(
-            map_path(Path::new("/a/b/c/d"), &renames),
-            PathBuf::from("/a/b{x}/c{x}/d")
-        );
-    }
-
-    #[test]
-    fn shortcuts() {
-        let ks = |s| Keystroke::parse(s).unwrap();
-        assert!(shortcut_matches("i", &ks("i")));
-        assert!(shortcut_matches("shift-i", &ks("shift-i")));
-        assert!(!shortcut_matches("i", &ks("shift-i")));
-        assert!(!shortcut_matches("bad--", &ks("i")));
-        assert_eq!(shortcut_label("shift-i"), "⇧I");
-        assert_eq!(shortcut_label("cmd-1"), "⌘1");
-        assert!(shortcut_eq("Shift-A", "shift-a"));
-        assert!(!shortcut_eq("a", "shift-a"));
-        // 組み込みのキーはすべて解釈できる
-        for k in BUILTIN_KEYS {
-            assert!(Keystroke::parse(k).is_ok(), "{k}");
-        }
-    }
-}
-
 /// 進み具合を出す時間の掛かる処理（R-065）。処理の側が `permille` を更新し、`cancel` を見る。
 pub(crate) struct Job {
     /// 「zip に圧縮」など。
@@ -2950,5 +2904,54 @@ impl Workspace {
                     ))
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
             )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_paths() {
+        let renames = vec![(PathBuf::from("/a/b"), PathBuf::from("/a/b{x}"))];
+        assert_eq!(
+            map_path(Path::new("/a/b"), &renames),
+            PathBuf::from("/a/b{x}")
+        );
+        assert_eq!(
+            map_path(Path::new("/a/b/c"), &renames),
+            PathBuf::from("/a/b{x}/c")
+        );
+        assert_eq!(
+            map_path(Path::new("/a/bc"), &renames),
+            PathBuf::from("/a/bc")
+        );
+        // 中の項目、フォルダの順に変えたとき
+        let renames = vec![
+            (PathBuf::from("/a/b/c"), PathBuf::from("/a/b/c{x}")),
+            (PathBuf::from("/a/b"), PathBuf::from("/a/b{x}")),
+        ];
+        assert_eq!(
+            map_path(Path::new("/a/b/c/d"), &renames),
+            PathBuf::from("/a/b{x}/c{x}/d")
+        );
+    }
+
+    #[test]
+    fn shortcuts() {
+        let ks = |s| Keystroke::parse(s).unwrap();
+        assert!(shortcut_matches("i", &ks("i")));
+        assert!(shortcut_matches("shift-i", &ks("shift-i")));
+        assert!(!shortcut_matches("i", &ks("shift-i")));
+        assert!(!shortcut_matches("bad--", &ks("i")));
+        assert_eq!(shortcut_label("shift-i"), "⇧I");
+        assert_eq!(shortcut_label("cmd-1"), "⌘1");
+        assert!(shortcut_eq("Shift-A", "shift-a"));
+        assert!(!shortcut_eq("a", "shift-a"));
+        // 組み込みのキーはすべて解釈できる
+        for k in BUILTIN_KEYS {
+            assert!(Keystroke::parse(k).is_ok(), "{k}");
+        }
     }
 }

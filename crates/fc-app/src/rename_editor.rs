@@ -1,8 +1,11 @@
 //! 名前の変更画面（R-005・R-062〜R-064）。
 //!
 //! - 上段: 元の名前。中段: 名前をブロックに分けた入力欄（前後に空の欄）。下段: 変更後の名前のプレビュー。
-//! - ブロックは編集でき、左端のつまみをドラッグして並べ替える。括弧の有無と種類はブロックごと、
-//!   区切り記号（空白・アンダーバー）は名前全体で切り替える。
+//! - ブロックは編集でき、左端のつまみをドラッグして並べ替える。区切り記号（アンダーバー・空白）は名前全体で
+//!   切り替える（既定はアンダーバー。R-075）。
+//! - ブロックはクリックで選ぶ（⌘クリックで追加・外す、⇧クリックで範囲。R-072）。ブロックの下の括弧の
+//!   ボタンは選んだブロックに当て（R-073）、「選んだブロックで検索」は選んだブロックの文字で検索する（R-074）。
+//! - 長いブロックは行の幅いっぱいまで広がり、それでも収まらなければ入力欄の中で横に送る（R-071）。
 //! - 複数の項目を選んでいるときは、同じ位置のブロックの違う部分をワイルドカード（＊）で表す
 //!   （`fc_core::blocks`）。
 //! - 「置き換え」でプレビューの名前を新しいブロックに分け直し、続けて編集できる。「書き換え」（Enter）で実行。
@@ -18,7 +21,7 @@ use fc_core::blocks::{self, Block, Bracket, BracketChoice, Column, Edit, Separat
 use gpui::{
     AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, anchored, deferred, div, prelude::FluentBuilder, px,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::text_input::{TextInput, TextInputEvent};
@@ -36,8 +39,8 @@ pub(crate) struct RenameEditor {
     sep: Separator,
     /// 画面を動かした量（中央からのずれ。ピクセル）。
     pub offset: (f32, f32),
-    /// 括弧の選択肢を開いているブロック。
-    bracket_menu: Option<usize>,
+    /// ⇧クリックで範囲を選ぶときの起点（最後にクリックしたブロック）。
+    anchor: Option<usize>,
     /// 外へドラッグして消したブロックと、その位置（新しい順に戻す）。
     removed: Vec<(usize, BlockBox)>,
 }
@@ -55,6 +58,8 @@ struct BlockBox {
     /// 元の列（前後に足した欄なら `None`）。
     source: Option<usize>,
     bracket: BracketChoice,
+    /// 選んでいるか（R-072）。
+    selected: bool,
 }
 
 /// ドラッグ中のブロック（並べ替え用）。
@@ -161,7 +166,8 @@ impl Workspace {
                 suffix: entry.name[parsed.base.len()..].to_owned(),
             });
         }
-        let sep = Separator::guess(current.iter().map(String::as_str));
+        // 区切りは、元の名前に関わらずアンダーバーを既定にする（R-075）
+        let sep = Separator::Underscore;
         let mut editor = RenameEditor {
             targets,
             current,
@@ -170,7 +176,7 @@ impl Workspace {
             boxes: Vec::new(),
             sep,
             offset: (0.0, 0.0),
-            bracket_menu: None,
+            anchor: None,
             removed: Vec::new(),
         };
         self.rebuild_blocks(&mut editor, window, cx);
@@ -187,7 +193,7 @@ impl Workspace {
     ) {
         editor.names = editor.current.iter().map(|n| blocks::split(n)).collect();
         editor.cols = blocks::columns(&editor.names);
-        editor.bracket_menu = None;
+        editor.anchor = None;
         editor.removed.clear();
         let mut boxes = vec![self.new_block_box(None, "", BracketChoice::Set(None), window, cx)];
         for (i, c) in editor.cols.clone().iter().enumerate() {
@@ -235,6 +241,7 @@ impl Workspace {
             input,
             source,
             bracket,
+            selected: false,
         }
     }
 
@@ -287,7 +294,7 @@ impl Workspace {
         {
             let b = editor.boxes.remove(from);
             editor.boxes.insert(to, b);
-            editor.bracket_menu = None;
+            editor.anchor = None;
             cx.notify();
         }
     }
@@ -299,7 +306,7 @@ impl Workspace {
         {
             let b = editor.boxes.remove(ix);
             editor.removed.push((ix, b));
-            editor.bracket_menu = None;
+            editor.anchor = None;
             cx.notify();
         }
     }
@@ -311,9 +318,59 @@ impl Workspace {
         {
             let ix = ix.min(editor.boxes.len());
             editor.boxes.insert(ix, b);
-            editor.bracket_menu = None;
+            editor.anchor = None;
             cx.notify();
         }
+    }
+
+    /// ブロックをクリックしたとき（R-072）。そのまま: そのブロックだけを選ぶ。⌘: 選択に足す・外す。
+    /// ⇧: 最後にクリックしたブロックからの範囲を選ぶ。
+    fn click_block(&mut self, ix: usize, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
+        let Some(editor) = self.rename_editor_mut() else {
+            return;
+        };
+        if ix >= editor.boxes.len() {
+            return;
+        }
+        if modifiers.shift
+            && let Some(anchor) = editor.anchor.filter(|a| *a < editor.boxes.len())
+        {
+            let (lo, hi) = (anchor.min(ix), anchor.max(ix));
+            for (k, b) in editor.boxes.iter_mut().enumerate() {
+                b.selected = (lo..=hi).contains(&k);
+            }
+        } else if modifiers.platform {
+            editor.boxes[ix].selected = !editor.boxes[ix].selected;
+            editor.anchor = Some(ix);
+        } else {
+            for (k, b) in editor.boxes.iter_mut().enumerate() {
+                b.selected = k == ix;
+            }
+            editor.anchor = Some(ix);
+        }
+        cx.notify();
+    }
+
+    /// 選んだブロックに括弧を当てる（R-073）。
+    fn apply_bracket(&mut self, choice: BracketChoice, cx: &mut Context<Self>) {
+        if let Some(editor) = self.rename_editor_mut() {
+            for b in editor.boxes.iter_mut().filter(|b| b.selected) {
+                b.bracket = choice;
+            }
+            cx.notify();
+        }
+    }
+
+    /// 選んだブロックの文字（並び順に空白でつなぐ。ワイルドカードは除く）で検索する（R-074）。
+    fn search_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(crate::workspace::Dialog::Rename(editor)) = &self.dialog else {
+            return;
+        };
+        let term = selected_text(editor, cx);
+        if term.is_empty() {
+            return self.set_message("検索するブロックを選んでください", true, cx);
+        }
+        self.open_search(&term, cx);
     }
 
     /// プレビューの名前（タグと拡張子を除く）を既定の検索エンジンで検索する（R-067・R-069）。
@@ -405,105 +462,185 @@ impl Workspace {
             originals = originals.child(div().truncate().child(t.original.clone()));
         }
 
-        // 中段: ブロック
+        // 中段: ブロック（クリックで選ぶ。R-072）
         let mut row = div().flex().flex_wrap().items_center().gap_1p5();
         for (ix, b) in editor.boxes.iter().enumerate() {
             let text = b.input.read(cx).content().to_owned();
-            let width = text_width(&text).clamp(48.0, 280.0);
+            // 長いブロックは行の幅いっぱいまで広げる。それでも収まらない分は入力欄の中で横に送る（R-071）
+            let width = text_width(&text).clamp(48.0, BLOCK_MAX_WIDTH);
             let added = b.source.is_none();
             let label: SharedString = if text.is_empty() {
                 "（空）".into()
             } else {
                 text.clone().into()
             };
-            let bracket_label = match b.bracket {
-                BracketChoice::Keep => "そのまま".to_owned(),
-                BracketChoice::Set(None) => "括弧なし".to_owned(),
-                BracketChoice::Set(Some(br)) => br.label(),
+            // 括弧は入力欄の両側に薄く出す。「元のまま」は項目ごとに括弧が違う列
+            let (open, close) = match b.bracket {
+                BracketChoice::Set(Some(br)) => {
+                    let (o, c) = br.chars();
+                    (o.to_string(), c.to_string())
+                }
+                BracketChoice::Keep => ("‹".to_owned(), "›".to_owned()),
+                BracketChoice::Set(None) => (String::new(), String::new()),
             };
-            let menu_open = editor.bracket_menu == Some(ix);
-            let mixed = b
-                .source
-                .and_then(|c| editor.cols.get(c))
-                .is_some_and(|c| c.bracket == BracketChoice::Keep);
-            let mut cell = div()
+            let bracket_mark = |t: String| {
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(theme.fg_muted)
+                    .child(t)
+            };
+            let selected = b.selected;
+            let cell = div()
                 .id(("block", ix))
-                .relative()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap_0p5()
+                .max_w_full()
                 .h(px(30.0))
                 .pl_1()
-                .pr_1()
+                .pr_2()
                 .rounded_full()
                 .border_1()
-                .border_color(if added {
+                .border_color(if selected {
+                    theme.selection
+                } else if added {
                     theme.border.opacity(0.6)
                 } else {
                     theme.border
                 })
-                .bg(if added { theme.sidebar_bg } else { theme.bg })
+                .when(selected, |d| d.border_2())
+                .bg(if selected {
+                    theme.selection.opacity(0.12)
+                } else if added {
+                    theme.sidebar_bg
+                } else {
+                    theme.bg
+                })
                 .drag_over::<BlockDrag>(move |s, _, _, _| {
                     s.border_color(theme.selection).bg(theme.hover)
                 })
                 .on_drop(
                     cx.listener(move |this, d: &BlockDrag, _, cx| this.move_block(d.ix, ix, cx)),
                 )
+                .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
+                    this.click_block(ix, e.modifiers(), cx)
+                }))
                 // 並べ替えのつまみ
                 .child(
                     div()
                         .id(("grip", ix))
+                        .flex_shrink_0()
                         .px_1()
                         .text_xs()
                         .text_color(theme.fg_muted)
                         .cursor_grab()
                         .child("⋮⋮")
                         .on_drag(BlockDrag { ix, label }, |d, _, _, cx| cx.new(|_| d.clone()))
-                        .tooltip(crate::chrome::Tooltip::text("ドラッグして並べ替え", None)),
+                        .tooltip(crate::chrome::Tooltip::text(
+                            "ドラッグで並べ替え・枠の外へドラッグで削除",
+                            None,
+                        )),
                 )
-                .child(div().w(px(width)).text_sm().child(b.input.clone()))
+                .when(!open.is_empty(), |d| d.child(bracket_mark(open)))
                 .child(
                     div()
-                        .id(("bracket", ix))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .text_xs()
-                        .cursor_pointer()
-                        .bg(if menu_open {
-                            theme.button_active
-                        } else {
-                            theme.sidebar_bg
-                        })
-                        .text_color(theme.fg_muted)
-                        .hover(|s| s.bg(theme.button_active))
-                        .child(bracket_label)
-                        .tooltip(crate::chrome::Tooltip::text("括弧の有無と種類", None))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(e) = this.rename_editor_mut() {
-                                e.bracket_menu = if e.bracket_menu == Some(ix) {
-                                    None
-                                } else {
-                                    Some(ix)
-                                };
-                                cx.notify();
-                            }
-                        })),
-                );
-            if menu_open {
-                cell = cell.child(
-                    div().absolute().top_full().right_0().child(
-                        deferred(
-                            anchored()
-                                .snap_to_window()
-                                .child(self.bracket_menu(ix, mixed, b.bracket, &theme, cx)),
-                        )
-                        .with_priority(3),
-                    ),
-                );
-            }
+                        .w(px(width))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_sm()
+                        .child(b.input.clone()),
+                )
+                .when(!close.is_empty(), |d| d.child(bracket_mark(close)))
+                .when(b.bracket == BracketChoice::Keep, |d| {
+                    d.tooltip(crate::chrome::Tooltip::text(
+                        "括弧は項目ごとの元のまま",
+                        None,
+                    ))
+                });
             row = row.child(cell);
         }
+
+        // ブロックの下: 選んだブロックへの括弧（R-073）と検索（R-074）
+        let chosen: Vec<&BlockBox> = editor.boxes.iter().filter(|b| b.selected).collect();
+        let any_selected = !chosen.is_empty();
+        let common = chosen
+            .first()
+            .map(|b| b.bracket)
+            .filter(|c| chosen.iter().all(|b| b.bracket == *c));
+        let mut choices = vec![("なし".to_owned(), BracketChoice::Set(None))];
+        for br in Bracket::ALL {
+            choices.push((br.label(), BracketChoice::Set(Some(br))));
+        }
+        if many {
+            choices.push(("元のまま".to_owned(), BracketChoice::Keep));
+        }
+        let mut bracket_bar = div().flex().flex_wrap().items_center().gap_0p5().child(
+            div()
+                .text_xs()
+                .text_color(theme.fg_muted)
+                .mr_1()
+                .child("括弧"),
+        );
+        for (k, (label, choice)) in choices.into_iter().enumerate() {
+            let on = common == Some(choice);
+            bracket_bar = bracket_bar.child(
+                div()
+                    .id(("bracket-choice", k))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .text_sm()
+                    .when(on, |d| d.bg(theme.selection).text_color(theme.selection_fg))
+                    .when(!on && any_selected, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(theme.hover))
+                    })
+                    .when(!any_selected, |d| d.text_color(theme.fg_muted.opacity(0.5)))
+                    .child(label)
+                    .when(any_selected, |d| {
+                        d.on_click(
+                            cx.listener(move |this, _, _, cx| this.apply_bracket(choice, cx)),
+                        )
+                    }),
+            );
+        }
+        let tools = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(bracket_bar)
+            .child(
+                div()
+                    .id("search-selected")
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .py_0p5()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.button_bg)
+                    .text_sm()
+                    .when(!any_selected, |d| d.text_color(theme.fg_muted.opacity(0.5)))
+                    .when(any_selected, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(theme.hover))
+                            .on_click(cx.listener(|this, _, _, cx| this.search_selected(cx)))
+                    })
+                    .child(crate::chrome::toolbar_icon_sized(
+                        "icons/search.svg",
+                        theme.fg_muted,
+                        13.0,
+                    ))
+                    .child("選んだブロックで検索")
+                    .tooltip(crate::chrome::Tooltip::text(
+                        format!("選んだブロックの文字を {engine} で検索"),
+                        None,
+                    )),
+            );
 
         // 区切り記号
         let sep_button = |id: &'static str, label: &'static str, sep: Separator| {
@@ -543,9 +680,9 @@ impl Workspace {
                     }))
                     .child(div().text_xs().text_color(theme.fg_muted).child(
                         if editor.removed.is_empty() {
-                            "枠の外へドラッグで削除"
+                            "クリックで選択（⌘で追加・⇧で範囲）・枠の外へドラッグで削除"
                         } else {
-                            "枠の外へドラッグで削除・⌃Z で戻す"
+                            "クリックで選択（⌘で追加・⇧で範囲）・枠の外へドラッグで削除・⌃Z で戻す"
                         },
                     )),
             )
@@ -562,12 +699,12 @@ impl Workspace {
                             .rounded_full()
                             .border_1()
                             .border_color(theme.border)
-                            .child(sep_button("sep-space", "スペース", Separator::Space))
                             .child(sep_button(
                                 "sep-under",
                                 "アンダーバー",
                                 Separator::Underscore,
-                            )),
+                            ))
+                            .child(sep_button("sep-space", "スペース", Separator::Space)),
                     ),
             );
 
@@ -683,75 +820,34 @@ impl Workspace {
             .child(originals)
             .child(blocks_header)
             .child(row)
+            .child(tools)
             .child(section("プレビュー"))
             .child(preview)
             .child(buttons)
             .into_any_element()
     }
+}
 
-    /// ブロックの括弧の選択肢。
-    fn bracket_menu(
-        &self,
-        ix: usize,
-        mixed: bool,
-        current: BracketChoice,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = *theme;
-        let mut choices: Vec<(String, BracketChoice)> = Vec::new();
-        if mixed {
-            choices.push(("そのまま".to_owned(), BracketChoice::Keep));
-        }
-        choices.push(("括弧なし".to_owned(), BracketChoice::Set(None)));
-        for b in Bracket::ALL {
-            choices.push((b.label(), BracketChoice::Set(Some(b))));
-        }
-        let mut panel = div()
-            .id(("bracket-menu", ix))
-            .occlude()
-            .mt_1()
-            .p_1()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover_bg)
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .min_w(px(110.0));
-        for (k, (label, choice)) in choices.into_iter().enumerate() {
-            let on = choice == current;
-            panel = panel.child(
-                div()
-                    .id(("bracket-choice", k))
-                    .px_2()
-                    .h(px(22.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(5.0))
-                    .text_sm()
-                    .cursor_pointer()
-                    .when(on, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                    .hover(move |s| s.bg(theme.selection).text_color(theme.selection_fg))
-                    .child(if on {
-                        format!("✓ {label}")
-                    } else {
-                        format!("　 {label}")
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(e) = this.rename_editor_mut()
-                            && let Some(b) = e.boxes.get_mut(ix)
-                        {
-                            b.bracket = choice;
-                            e.bracket_menu = None;
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        panel
-    }
+/// ブロックの入力欄の幅の上限（ピクセル。名前の変更画面の行の幅に収まる大きさ。R-071）。
+const BLOCK_MAX_WIDTH: f32 = 680.0;
+
+/// 選んだブロックの文字を並び順に空白でつないだもの。ワイルドカード（＊・*）と前後の空白は除く。
+fn selected_text(editor: &RenameEditor, cx: &gpui::App) -> String {
+    editor
+        .boxes
+        .iter()
+        .filter(|b| b.selected)
+        .map(|b| {
+            b.input
+                .read(cx)
+                .content()
+                .replace([blocks::WILDCARD, '*'], " ")
+                .trim()
+                .to_owned()
+        })
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// 入力欄の幅の見積もり（ピクセル）。半角は約 8、全角は約 14。
