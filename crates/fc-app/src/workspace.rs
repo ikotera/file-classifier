@@ -59,6 +59,7 @@ actions!(
         Trash,
         StartRename,
         CopyFiles,
+        NewFolder,
         FocusSearch,
         TogglePreview,
         ViewList,
@@ -110,6 +111,8 @@ builtin_keys! {
     "cmd-z" => Undo,
     "cmd-backspace" => Trash,
     "cmd-c" => CopyFiles,
+    // 新しいフォルダ（選んだフォルダの中、または表示中のフォルダの中。R-082）
+    "cmd-b" => NewFolder,
     "cmd-f" => FocusSearch,
     "cmd-1" => ViewList,
     "cmd-2" => ViewIcons,
@@ -148,8 +151,6 @@ pub(crate) enum Dialog {
     Preview(Plan),
     /// タグの登録（名前の入力）。
     AddTag(Entity<TextInput>),
-    /// 名前の変更（R-005・R-062〜R-064。ブロック編集）。
-    Rename(Box<crate::rename_editor::RenameEditor>),
     /// 設定画面（R-026・R-069）。
     Settings(Box<crate::search_engines::SettingsState>),
 }
@@ -174,6 +175,12 @@ pub struct Workspace {
     loading: bool,
     /// 計画・実行の最中（重ねて実行しない）。
     pub(crate) busy: bool,
+    /// 一覧の空いている所をクリックして、表示中のフォルダ自体を選んでいるか（R-081）。
+    pub(crate) folder_selected: bool,
+    /// 次に読み直したときに選ぶ項目（圧縮・解凍で作った物、新しいフォルダ。R-079・R-082）。
+    pub(crate) select_after_reload: Option<Vec<PathBuf>>,
+    /// 開いている名前の変更ウィンドウ（R-084）。
+    pub(crate) rename_window: Option<gpui::WindowHandle<crate::rename_editor::RenameEditor>>,
     /// 進み具合を出す時間の掛かる処理（圧縮・解凍など。R-065）。
     pub(crate) job: Option<Job>,
     /// 実行後に、タグが変わった自動タグのフォルダの中のファイルへの付与を提案するか。
@@ -234,9 +241,6 @@ pub(crate) struct Drag {
     /// ドラッグ開始時のマウス位置と幅。
     start_x: f32,
     start_w: f32,
-    /// 縦方向も使うドラッグ（名前の変更画面の移動）の、開始時のマウス位置と位置。
-    start_y: f32,
-    start_v: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -247,8 +251,6 @@ pub(crate) enum DragTarget {
     Preview,
     /// アイコン表示のアイコンの大きさ（R-058）。`start_w` は大きさ（rem）。
     IconSize,
-    /// 名前の変更画面の位置（R-062）。
-    Dialog,
 }
 
 /// 名前の列の最低限の幅（狭いときはタグの列が先に縮む）。
@@ -346,6 +348,9 @@ impl Workspace {
             generation: 0,
             loading: false,
             busy: false,
+            folder_selected: false,
+            select_after_reload: None,
+            rename_window: None,
             job: None,
             chain_after: true,
             dialog: None,
@@ -397,6 +402,7 @@ impl Workspace {
         self.generation += 1;
         let generation = self.generation;
         self.current = dir.clone();
+        self.folder_selected = false;
         self.loading = true;
         self.message = None;
         cx.notify();
@@ -444,6 +450,13 @@ impl Workspace {
     pub(crate) fn reload(&mut self, renames: Vec<(PathBuf, PathBuf)>, cx: &mut Context<Self>) {
         let map = |p: &Path| map_path(p, &renames);
         self.current = map(&self.current);
+        // 表示中のフォルダ自体をゴミ箱へ移したときなどは、残っている一番近い親を表示する
+        if !self.current.is_dir()
+            && let Some(dir) = self.current.ancestors().find(|p| p.is_dir())
+        {
+            self.current = dir.to_owned();
+            self.folder_selected = false;
+        }
         if let Some(search) = &mut self.search {
             // 検索中は同じ条件で探し直し、選択は変更後のパスで引き継ぐ
             search.root = map(&search.root);
@@ -464,12 +477,18 @@ impl Workspace {
             .filter(|r| r.expanded)
             .map(|r| map(&r.entry.path))
             .collect();
-        let selected: HashSet<PathBuf> = self.tree.selected.iter().map(|p| map(p)).collect();
-        let cursor = self
+        let mut selected: HashSet<PathBuf> = self.tree.selected.iter().map(|p| map(p)).collect();
+        let mut cursor = self
             .tree
             .cursor
             .and_then(|c| self.tree.rows.get(c))
             .map(|r| map(&r.entry.path));
+        // 作った物を選ぶ（R-079・R-082）
+        if let Some(made) = self.select_after_reload.take().filter(|m| !m.is_empty()) {
+            cursor = made.last().cloned();
+            selected = made.into_iter().collect();
+            self.folder_selected = false;
+        }
         self.generation += 1;
         let generation = self.generation;
         let hidden = self.ui.show_hidden;
@@ -720,13 +739,91 @@ impl Workspace {
 
     // ---- 操作（計画 → 確認 → 実行） ----
 
-    /// 右ペインで選択中の項目のパス。
+    /// 右ペインで選択中の項目のパス。表示中のフォルダ自体を選んでいれば、そのフォルダ（R-081）。
     pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
-        self.tree
-            .selection()
+        self.selection_entries()
             .iter()
             .map(|e| e.path.clone())
             .collect()
+    }
+
+    /// 右ペインで選択中の項目。行を選んでいなくて、表示中のフォルダ自体を選んでいれば、そのフォルダ（R-081）。
+    pub(crate) fn selection_entries(&self) -> Vec<Rc<Entry>> {
+        let rows = self.tree.selection();
+        if !rows.is_empty() || !self.folder_selected || self.search.is_some() {
+            return rows;
+        }
+        fc_core::listing::entry_for(&self.current)
+            .map(|e| vec![Rc::new(e)])
+            .unwrap_or_default()
+    }
+
+    /// 一覧の空いている所をクリックしたとき: 行の選択を外し、表示中のフォルダ自体を選ぶ（R-081）。
+    pub(crate) fn select_current_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        self.close_context_menu(cx);
+        if self.search.is_some() {
+            return;
+        }
+        self.tree.clear_selection();
+        self.folder_selected = true;
+        self.update_preview(cx);
+        cx.notify();
+    }
+
+    fn on_empty_mouse_down(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_current_folder(window, cx);
+    }
+
+    /// 一覧の空いている所の右クリック: 表示中のフォルダ自体を選んでメニューを出す（R-081・R-082）。
+    fn on_empty_right_down(
+        &mut self,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog.is_some() || self.search.is_some() {
+            return;
+        }
+        self.select_current_folder(window, cx);
+        self.open_folder_context_menu(e.position, cx);
+    }
+
+    /// 新しいフォルダを作る（R-082）。フォルダを1つだけ選んでいればその中、それ以外（表示中のフォルダ自体を
+    /// 選んでいる・ファイルを選んでいる・何も選んでいない）は表示中のフォルダの中に作り、作ったフォルダを選ぶ。
+    pub(crate) fn new_folder(&mut self, _: &NewFolder, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() || self.busy || self.search.is_some() {
+            return;
+        }
+        let rows = self.tree.selection();
+        let parent = match rows.as_slice() {
+            [only] if only.is_dir() && !self.folder_selected => only.path.clone(),
+            _ => self.current.clone(),
+        };
+        let made = match fc_core::listing::create_folder(&parent, "名称未設定フォルダ") {
+            Ok(p) => p,
+            Err(e) => return self.set_message(format!("フォルダを作れません: {e}"), true, cx),
+        };
+        // 選んだフォルダの中に作ったときは、そのフォルダを開いて見えるようにする
+        if let Some(row) = self.tree.rows.iter_mut().find(|r| r.entry.path == parent) {
+            row.expanded = true;
+        }
+        let name = made
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.set_message(
+            format!("「{name}」を作りました（Space で名前を変更）"),
+            false,
+            cx,
+        );
+        self.select_after_reload = Some(vec![made]);
+        self.reload(Vec::new(), cx);
     }
 
     pub(crate) fn add_tags(
@@ -1355,6 +1452,7 @@ impl Workspace {
     }
 
     fn move_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        self.folder_selected = false;
         self.tree.move_cursor(delta, extend);
         if let Some(c) = self.tree.cursor {
             self.scroll_to_cursor(c);
@@ -1417,6 +1515,7 @@ impl Workspace {
             return;
         }
         let m = event.modifiers();
+        self.folder_selected = false;
         self.tree.click(ix, m.platform, m.shift);
         self.update_preview(cx);
         cx.notify();
@@ -1715,6 +1814,7 @@ impl Workspace {
     fn render_path_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let segments = self.path_segments();
         let last = segments.len().saturating_sub(1);
+        let folder_selected = self.folder_selected && self.search.is_none();
         let mut bar = div()
             .id("path-bar")
             .flex()
@@ -1762,6 +1862,10 @@ impl Workspace {
                         d.flex_shrink_0()
                             .text_color(theme.fg)
                             .font_weight(gpui::FontWeight::MEDIUM)
+                    })
+                    // 表示中のフォルダ自体を選んでいるときは、今の場所を選択の色にする（R-081）
+                    .when(i == last && folder_selected, |d| {
+                        d.bg(theme.selection).text_color(theme.selection_fg)
                     })
                     .children(icon)
                     .child(div().truncate().child(label))
@@ -1962,8 +2066,6 @@ impl Workspace {
                         target: DragTarget::Column(col, sign),
                         start_x: f32::from(e.position.x),
                         start_w: this.column_width(col),
-                        start_y: 0.0,
-                        start_v: 0.0,
                     });
                 }),
             )
@@ -1998,8 +2100,6 @@ impl Workspace {
                             target,
                             start_x: f32::from(e.position.x),
                             start_w,
-                            start_y: 0.0,
-                            start_v: 0.0,
                         });
                     }),
                 ),
@@ -2046,12 +2146,6 @@ impl Workspace {
                 let (min, max) = crate::ui_state::PREVIEW_WIDTH_RANGE;
                 self.ui.preview_width = (drag.start_w - dx).clamp(min, max);
             }
-            DragTarget::Dialog => {
-                let dy = f32::from(e.position.y) - drag.start_y;
-                let offset = (drag.start_w + dx, drag.start_v + dy);
-                self.move_rename_dialog(offset, cx);
-                return;
-            }
             DragTarget::IconSize => {
                 let (min, max) = crate::icon_view::ICON_SIZE_RANGE;
                 self.ui.icon_size = (drag.start_w + dx * Self::icon_size_per_px()).clamp(min, max);
@@ -2073,23 +2167,6 @@ impl Workspace {
             target: DragTarget::IconSize,
             start_x: x,
             start_w: self.icon_size(),
-            start_y: 0.0,
-            start_v: 0.0,
-        });
-    }
-
-    /// 名前の変更画面の移動を始める（R-062）。
-    pub(crate) fn start_dialog_drag(&mut self, x: f32, y: f32) {
-        let (ox, oy) = match &self.dialog {
-            Some(Dialog::Rename(e)) => e.offset,
-            _ => return,
-        };
-        self.drag = Some(Drag {
-            target: DragTarget::Dialog,
-            start_x: x,
-            start_w: ox,
-            start_y: y,
-            start_v: oy,
         });
     }
 
@@ -2331,9 +2408,12 @@ impl Workspace {
                                 .on_click(cx.listener(move |this, event, window, cx| {
                                     this.on_row_click(ix, event, window, cx)
                                 }))
+                                // 行の上の押下は、一覧の空いている所のクリック（R-081）として扱わない
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
                                         this.open_context_menu(ix, event.position, window, cx)
                                     }),
                                 ),
@@ -2377,6 +2457,12 @@ impl Workspace {
             (format!("検索中…（{}）", search.root.display()), false)
         } else if let Some((text, is_error)) = &self.message {
             (text.clone(), *is_error)
+        } else if self.folder_selected && selected == 0 && self.search.is_none() {
+            let name = self.current.file_name().map_or_else(
+                || self.current.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            (format!("「{name}」（表示中のフォルダ）を選択"), false)
         } else if selected > 0 {
             (
                 format!("{} 項目中 {selected} 項目を選択", self.tree.len()),
@@ -2468,6 +2554,8 @@ impl Render for Workspace {
             )
             .track_scroll(self.scroll.clone())
             .flex_1()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_empty_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_empty_right_down))
         } else {
             uniform_list(
                 "rows",
@@ -2478,6 +2566,8 @@ impl Render for Workspace {
             )
             .track_scroll(self.scroll.clone())
             .flex_1()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_empty_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_empty_right_down))
         };
         let preview = self.render_preview_pane(&theme);
         div()
@@ -2538,6 +2628,7 @@ impl Render for Workspace {
                 this.set_view_mode(crate::icon_view::ViewMode::Icons, cx)
             }))
             .on_action(cx.listener(|this, _: &CancelJob, _, cx| this.cancel_job(cx)))
+            .on_action(cx.listener(Self::new_folder))
             .on_action(cx.listener(|this, _: &ShowVersion, _, cx| {
                 this.set_message(
                     format!("file-classifier {}", env!("CARGO_PKG_VERSION")),

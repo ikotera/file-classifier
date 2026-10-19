@@ -22,7 +22,7 @@ use gpui::{
 };
 
 use crate::theme::Theme;
-use crate::workspace::{Job, StartRename, Trash, Workspace};
+use crate::workspace::{Job, NewFolder, StartRename, Trash, Workspace};
 
 pub(crate) struct ContextMenu {
     /// 開いた位置（ウィンドウ座標）。
@@ -94,6 +94,20 @@ impl Workspace {
             self.tree.click(ix, false, false);
             self.update_preview(cx);
         }
+        self.context_menu = Some(ContextMenu {
+            position,
+            page: MenuPage::Main,
+            submenu: None,
+        });
+        cx.notify();
+    }
+
+    /// 一覧の空いている所を右クリックしたとき（表示中のフォルダ自体を選んだ後。R-081・R-082）。
+    pub(crate) fn open_folder_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         self.context_menu = Some(ContextMenu {
             position,
             page: MenuPage::Main,
@@ -181,6 +195,11 @@ impl Workspace {
                         }
                         made.push((path, r.map_err(|e| e.to_string())));
                     }
+                    // 作った物は、読み直した後に選ぶ（R-079）
+                    let created: Vec<PathBuf> = made
+                        .iter()
+                        .filter_map(|(_, m)| m.as_ref().ok().cloned())
+                        .collect();
                     // 出来上がった物があるときだけ、元をゴミ箱へ移す（ネットワークドライブではゴミ箱フォルダへ。R-077）
                     let results = made
                         .into_iter()
@@ -191,17 +210,19 @@ impl Workspace {
                         })
                         .collect();
                     let description = format!("{}（元をゴミ箱へ）", op.label());
-                    Some(fc_core::exec::record_external(
-                        &journal,
-                        &description,
-                        results,
+                    Some((
+                        fc_core::exec::record_external(&journal, &description, results),
+                        created,
                     ))
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.job = None;
                 match result {
-                    Some(r) => this.finish(r, &format!("{}: ", op.label()), false, window, cx),
+                    Some((r, created)) => {
+                        this.select_after_reload = Some(created);
+                        this.finish(r, &format!("{}: ", op.label()), false, window, cx)
+                    }
                     None => {
                         this.busy = false;
                         this.set_message(
@@ -248,7 +269,7 @@ impl Workspace {
 
     /// 選択中の項目ごとに、タグと拡張子を除いた名前を既定の検索エンジンで検索する（1件ごとにタブを開く。R-069）。
     fn search_names(&mut self, cx: &mut Context<Self>) {
-        for entry in self.tree.selection() {
+        for entry in self.selection_entries() {
             let term = finder_ext::search_term(&entry.path, entry.is_dir());
             if !self.open_search(&term, cx) {
                 return;
@@ -280,7 +301,7 @@ impl Workspace {
         let items = match kind {
             SubKind::OpenWith => {
                 // 先頭のファイルを開けるアプリを候補にする
-                let first = self.tree.selection().into_iter().find(|e| !e.is_dir());
+                let first = self.selection_entries().into_iter().find(|e| !e.is_dir());
                 let apps = first.map(|f| fc_mac::apps_for(&f.path)).unwrap_or_default();
                 SubItems::Apps(apps)
             }
@@ -302,7 +323,7 @@ impl Workspace {
 
     /// メニューの項目の一覧。
     fn menu_entries(&self, page: &MenuPage) -> Vec<MenuEntry> {
-        let selection = self.tree.selection();
+        let selection = self.selection_entries();
         let count = selection.len();
         let any = count > 0;
         let n = if count > 1 {
@@ -331,12 +352,20 @@ impl Workspace {
         let all_zip = all_archives && formats.iter().all(|f| *f == Some(Format::Zip));
         let all_rar = all_archives && formats.iter().all(|f| *f == Some(Format::Rar));
 
+        // 新しいフォルダ: 選んだフォルダ（1つ）の中、または表示中のフォルダの中（R-082）
+        v.push(MenuEntry::run(
+            "新規フォルダ",
+            "⌘B",
+            self.search.is_none(),
+            |this, w, cx| this.new_folder(&NewFolder, w, cx),
+        ));
+        v.push(MenuEntry::Separator);
         v.push(MenuEntry::run(
             format!("開く{n}"),
             "⌘↓",
             any,
             |this, _, cx| {
-                let sel = this.tree.selection();
+                let sel = this.selection_entries();
                 this.open_entries(sel, cx);
             },
         ));

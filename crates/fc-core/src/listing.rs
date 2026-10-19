@@ -118,6 +118,24 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// `parent` の中に新しいフォルダを作り、そのパスを返す（R-082）。`name` が使われていれば、Finder と同じく
+/// 「名前 2」「名前 3」…とする。
+pub fn create_folder(parent: &Path, name: &str) -> io::Result<PathBuf> {
+    for n in 1..1000 {
+        let candidate = if n == 1 {
+            parent.join(name)
+        } else {
+            parent.join(format!("{name} {n}"))
+        };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("空いている名前が見つかりません"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,5 +176,16 @@ mod tests {
         assert_eq!(format_size(1500), "1.5 KB");
         assert_eq!(format_size(25_000_000), "25 MB");
         assert_eq!(format_size(3_200_000_000), "3.2 GB");
+    }
+
+    #[test]
+    fn create_folder_numbers_taken_names() {
+        let dir = crate::test_util::tempdir();
+        let a = create_folder(dir.path(), "名称未設定フォルダ").unwrap();
+        let b = create_folder(dir.path(), "名称未設定フォルダ").unwrap();
+        assert_eq!(a, dir.path().join("名称未設定フォルダ"));
+        assert_eq!(b, dir.path().join("名称未設定フォルダ 2"));
+        assert!(a.is_dir() && b.is_dir());
+        assert!(create_folder(&dir.path().join("無い"), "x").is_err());
     }
 }

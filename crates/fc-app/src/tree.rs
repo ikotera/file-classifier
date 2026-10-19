@@ -200,6 +200,13 @@ impl Tree {
             .collect()
     }
 
+    /// 選択を全て外す（カーソルも外す）。
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.cursor = None;
+        self.anchor = None;
+    }
+
     pub fn is_selected(&self, ix: usize) -> bool {
         self.rows
             .get(ix)

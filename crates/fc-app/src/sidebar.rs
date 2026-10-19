@@ -5,20 +5,102 @@
 //! - タグのクリック: そのタグの項目を一覧する（仮想フォルダ）。右クリックで選択項目に付ける。「−」で外す。
 //! - ショートカットの表示（アイコンの左。R-049）のクリック: 入力モードになり、次に押したキーを割り当てる（R-004）。
 //!   タグを外すショートカットは表示しない（R-049。割り当て済みのキーは引き続き使える）。
+//! - Targets・タグ・Locations の項目は、ドラッグして同じ区分の中で並べ替えられる（R-080）。
 
 use std::path::Path;
 
 use fc_core::TaggedName;
 use gpui::{
-    AppContext, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AppContext, Context, Focusable, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::Theme;
 use crate::workspace::{Dialog, KeySlot, ROW_REMS, Workspace, shortcut_label};
 
+/// 左ペインの区分（並べ替えは同じ区分の中だけ。R-080）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Section {
+    Targets,
+    Tags,
+    Locations,
+}
+
+/// ドラッグ中の左ペインの項目（R-080）。
+#[derive(Clone)]
+pub(crate) struct SidebarDrag {
+    section: Section,
+    ix: usize,
+    label: SharedString,
+}
+
+impl Render for SidebarDrag {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::for_appearance(window.appearance());
+        div()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .bg(theme.popover_bg)
+            .border_1()
+            .border_color(theme.selection)
+            .shadow_md()
+            .text_sm()
+            .text_color(theme.fg)
+            .child(self.label.clone())
+    }
+}
+
 impl Workspace {
+    /// 左ペインの項目を、同じ区分の中で並べ替える（R-080）。
+    fn reorder_sidebar(
+        &mut self,
+        section: Section,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let moved = match section {
+            Section::Targets => {
+                fc_core::registry::Registry::move_item(&mut self.registry.folders, from, to)
+            }
+            Section::Tags => {
+                fc_core::registry::Registry::move_item(&mut self.registry.tags, from, to)
+            }
+            Section::Locations => {
+                let mut order: Vec<std::path::PathBuf> = self
+                    .locations_in_order()
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .collect();
+                let moved = fc_core::registry::Registry::move_item(&mut order, from, to);
+                self.registry.location_order = order;
+                moved
+            }
+        };
+        if moved {
+            // ショートカットの入力待ちは行の番号で覚えているので、並べ替えたら取り消す
+            self.capturing = None;
+            self.save_registry(cx);
+            cx.notify();
+        }
+    }
+
+    /// Locations を表示する並び（既定の場所と追加した場所。並べ替えた順）。
+    fn locations_in_order(&self) -> Vec<(SharedString, std::path::PathBuf)> {
+        let all: Vec<_> = default_locations()
+            .into_iter()
+            .chain(
+                self.registry
+                    .locations
+                    .iter()
+                    .map(|p| (location_label(p), p.clone())),
+            )
+            .collect();
+        self.registry.ordered_locations(all)
+    }
+
     pub(crate) fn render_sidebar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         // Finder と同じく、見出しは小さな太字（説明はマウスを載せるとバルーンで出す）
         let header = |label: &'static str, plus: gpui::Stateful<gpui::Div>| {
@@ -78,66 +160,68 @@ impl Workspace {
             let open_path = path.clone();
             let active = path == self.current;
             let missing = !path.is_dir();
-            pane =
-                pane.child(
-                    div()
-                        .id(("folder", ix))
-                        .group("row")
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px_1()
-                        .h(gpui::rems(ROW_REMS))
-                        .rounded_md()
-                        .text_sm()
-                        .cursor_pointer()
-                        .when(active, |d| d.bg(theme.selection_unfocused))
-                        .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
-                        .tooltip(tip(
-                            "クリック: 開く／右クリック: 選択項目をここへ移動",
-                            None,
-                        ))
-                        .child(self.key_badge(KeySlot::Folder(ix), &f.key, theme, cx))
-                        .child(crate::file_icons::icon_element(
-                            self.icon_for_path(
-                                &path,
-                                fc_core::listing::EntryKind::Dir,
-                                crate::file_icons::SMALL_ICON_PX,
-                                cx,
-                            ),
-                            gpui::rems(1.0),
-                            None,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(if missing { theme.fg_muted } else { theme.fg })
-                                .child(folder_label(&path)),
-                        )
-                        .child(remove_button(("unregister-folder", ix), theme).on_click(
-                            cx.listener(move |this, _, _, cx| {
+            pane = pane.child(
+                div()
+                    .id(("folder", ix))
+                    .map(|d| self.sortable(d, Section::Targets, ix, folder_label(&path), theme, cx))
+                    .group("row")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .h(gpui::rems(ROW_REMS))
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(theme.selection_unfocused))
+                    .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
+                    .tooltip(tip(
+                        "クリック: 開く／右クリック: 選択項目をここへ移動",
+                        None,
+                    ))
+                    .child(self.key_badge(KeySlot::Folder(ix), &f.key, theme, cx))
+                    .child(crate::file_icons::icon_element(
+                        self.icon_for_path(
+                            &path,
+                            fc_core::listing::EntryKind::Dir,
+                            crate::file_icons::SMALL_ICON_PX,
+                            cx,
+                        ),
+                        gpui::rems(1.0),
+                        None,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if missing { theme.fg_muted } else { theme.fg })
+                            .child(folder_label(&path)),
+                    )
+                    .child(
+                        remove_button(("unregister-folder", ix), theme).on_click(cx.listener(
+                            move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.capturing = None;
                                 this.registry.folders.remove(ix);
                                 this.save_registry(cx);
                                 cx.notify();
-                            }),
-                        ))
-                        // 左クリックでそのフォルダを開き、右クリックで選択項目を移動する（R-032）
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                            },
+                        )),
+                    )
+                    // 左クリックでそのフォルダを開き、右クリックで選択項目を移動する（R-032）
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus);
+                        this.navigate(open_path.clone(), cx);
+                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus);
-                            this.navigate(open_path.clone(), cx);
-                        }))
-                        .on_mouse_down(
-                            gpui::MouseButton::Right,
-                            cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus);
-                                this.move_to(path.clone(), window, cx);
-                            }),
-                        ),
-                );
+                            this.move_to(path.clone(), window, cx);
+                        }),
+                    ),
+            );
         }
 
         // タグ
@@ -173,9 +257,11 @@ impl Workspace {
             } else {
                 name
             };
+            let drag_label: SharedString = name.clone().into();
             pane = pane.child(
                 div()
                     .id(("tag", ix))
+                    .map(|d| self.sortable(d, Section::Tags, ix, drag_label, theme, cx))
                     .group("row")
                     .flex()
                     .items_center()
@@ -272,20 +358,16 @@ impl Workspace {
                 ))
                 .on_click(cx.listener(|this, _, _, cx| this.register_location(cx))),
         ));
-        let defaults = default_locations();
-        let n_defaults = defaults.len();
-        let added = self
-            .registry
-            .locations
-            .iter()
-            .map(|p| (location_label(p), p.clone()));
-        for (ix, (label, path)) in defaults.into_iter().chain(added).enumerate() {
+        let defaults: Vec<std::path::PathBuf> =
+            default_locations().into_iter().map(|(_, p)| p).collect();
+        for (ix, (label, path)) in self.locations_in_order().into_iter().enumerate() {
             let active = path == self.current;
-            let removable = ix >= n_defaults;
+            let removable = !defaults.contains(&path);
             let remove_path = path.clone();
             pane = pane.child(
                 div()
                     .id(("place", ix))
+                    .map(|d| self.sortable(d, Section::Locations, ix, label.clone(), theme, cx))
                     .group("row")
                     .px_1()
                     .h(gpui::rems(ROW_REMS))
@@ -345,6 +427,35 @@ impl Workspace {
                     ),
             )
             .child(pane)
+    }
+
+    /// 行をドラッグで並べ替えられるようにする（同じ区分の行の上に落とすと、その位置へ動く。R-080）。
+    fn sortable(
+        &self,
+        row: gpui::Stateful<gpui::Div>,
+        section: Section,
+        ix: usize,
+        label: SharedString,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = *theme;
+        row.on_drag(SidebarDrag { section, ix, label }, |d, _, _, cx| {
+            cx.new(|_| d.clone())
+        })
+        .can_drop(move |value, _, _| {
+            value
+                .downcast_ref::<SidebarDrag>()
+                .is_some_and(|d| d.section == section)
+        })
+        .drag_over::<SidebarDrag>(move |s, _, _, _| {
+            s.bg(theme.hover).border_t_2().border_color(theme.selection)
+        })
+        .on_drop(cx.listener(move |this, d: &SidebarDrag, _, cx| {
+            if d.section == section {
+                this.reorder_sidebar(section, d.ix, ix, cx);
+            }
+        }))
     }
 
     /// ショートカットの表示。クリックすると入力モードになり、次に押したキーを割り当てる（R-004）。

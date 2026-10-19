@@ -27,6 +27,9 @@ pub struct Registry {
     /// タグの索引の走査対象にもなる。
     #[serde(default)]
     pub locations: Vec<PathBuf>,
+    /// Locations の並び（既定の場所も含む。ドラッグで並べ替えたとき。R-080）。無い場所は後ろに元の順で並ぶ。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub location_order: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +111,27 @@ impl Registry {
         true
     }
 
+    /// Locations を表示する並びにする（`all` は既定の場所＋追加した場所の元の並び。R-080）。
+    pub fn ordered_locations<T>(&self, mut all: Vec<(T, PathBuf)>) -> Vec<(T, PathBuf)> {
+        all.sort_by_key(|(_, p)| {
+            self.location_order
+                .iter()
+                .position(|o| o == p)
+                .unwrap_or(usize::MAX)
+        });
+        all
+    }
+
+    /// `items` の `from` 番目を `to` 番目へ動かす（ドラッグでの並べ替え。R-080）。範囲外なら何もしない。
+    pub fn move_item<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
+        if from == to || from >= items.len() || to >= items.len() {
+            return false;
+        }
+        let item = items.remove(from);
+        items.insert(to, item);
+        true
+    }
+
     pub fn key_in_use(&self, key: &str) -> bool {
         self.folders.iter().any(|f| f.key.as_deref() == Some(key))
             || self
@@ -131,7 +155,11 @@ impl Registry {
                     changed = true;
                 }
             }
-            for l in &mut self.locations {
+            for l in self
+                .locations
+                .iter_mut()
+                .chain(self.location_order.iter_mut())
+            {
                 if let Ok(rest) = l.strip_prefix(from) {
                     *l = if rest.as_os_str().is_empty() {
                         to.clone()
@@ -202,5 +230,32 @@ mod tests {
         assert!(r.apply_renames(&[("/w/other".into(), "/w/other{x}".into())]));
         assert_eq!(r.folders[1].path, PathBuf::from("/w/other{x}"));
         assert!(!r.apply_renames(&[("/zzz".into(), "/yyy".into())]));
+    }
+
+    #[test]
+    fn reorder_items_and_locations() {
+        let mut v = vec!["a", "b", "c", "d"];
+        assert!(Registry::move_item(&mut v, 0, 2));
+        assert_eq!(v, ["b", "c", "a", "d"]);
+        assert!(Registry::move_item(&mut v, 3, 0));
+        assert_eq!(v, ["d", "b", "c", "a"]);
+        assert!(!Registry::move_item(&mut v, 1, 9));
+        let mut r = Registry::default();
+        let all = |names: &[&str]| -> Vec<(String, PathBuf)> {
+            names
+                .iter()
+                .map(|n| (n.to_string(), PathBuf::from(format!("/{n}"))))
+                .collect()
+        };
+        // 並びが無ければ元の順。並びにある物を先に、無い物は後ろに元の順で
+        assert_eq!(
+            r.ordered_locations(all(&["h", "i", "m"])),
+            all(&["h", "i", "m"])
+        );
+        r.location_order = vec![PathBuf::from("/m"), PathBuf::from("/h")];
+        assert_eq!(
+            r.ordered_locations(all(&["h", "i", "m", "x"])),
+            all(&["m", "h", "i", "x"])
+        );
     }
 }

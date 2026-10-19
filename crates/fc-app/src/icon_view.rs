@@ -289,9 +289,12 @@ impl Workspace {
                             .on_click(cx.listener(move |this, event, window, cx| {
                                 this.on_row_click(ix, event, window, cx)
                             }))
+                            // セルの上の押下は、空いている所のクリック（R-081）として扱わない
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
                                     this.open_context_menu(ix, event.position, window, cx)
                                 }),
                             ),
