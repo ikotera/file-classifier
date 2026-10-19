@@ -258,40 +258,32 @@ pub fn columns(names: &[Vec<Block>]) -> Vec<Column> {
         .collect()
 }
 
+/// 全ての文字列に共通する前の部分。文字単位で比べる（バイト位置で切ると、日本語などの複数バイトの文字の
+/// 途中で切れて panic する）。
 fn common_prefix(texts: &[&str]) -> String {
     let Some(first) = texts.first() else {
         return String::new();
     };
-    let mut out = String::new();
-    for (i, c) in first.char_indices() {
-        if texts.iter().all(|t| t[i..].starts_with(c)) {
-            out.push(c);
-        } else {
-            break;
-        }
-    }
-    out
+    let mut iters: Vec<_> = texts[1..].iter().map(|t| t.chars()).collect();
+    first
+        .chars()
+        .take_while(|c| iters.iter_mut().all(|it| it.next() == Some(*c)))
+        .collect()
 }
 
+/// 全ての文字列に共通する後ろの部分（文字単位で比べる）。
 fn common_suffix(texts: &[&str]) -> String {
     let Some(first) = texts.first() else {
         return String::new();
     };
-    let mut out: Vec<char> = Vec::new();
-    let mut len = 0;
-    for c in first.chars().rev() {
-        let n = len + c.len_utf8();
-        if texts
-            .iter()
-            .all(|t| t.len() >= n && t[t.len() - n..].starts_with(c))
-        {
-            out.push(c);
-            len = n;
-        } else {
-            break;
-        }
-    }
-    out.into_iter().rev().collect()
+    let mut iters: Vec<_> = texts[1..].iter().map(|t| t.chars().rev()).collect();
+    let mut out: Vec<char> = first
+        .chars()
+        .rev()
+        .take_while(|c| iters.iter_mut().all(|it| it.next() == Some(*c)))
+        .collect();
+    out.reverse();
+    out.into_iter().collect()
 }
 
 /// 編集後のブロック1つ。`source` は元の列（新しく足したブロックなら `None`）。
@@ -484,5 +476,27 @@ mod tests {
     fn guess_separator() {
         assert_eq!(Separator::guess(["a_b_c d"]), Separator::Underscore);
         assert_eq!(Separator::guess(["a b", "c"]), Separator::Space);
+    }
+
+    #[test]
+    fn mixed_scripts_do_not_split_characters() {
+        // 同じ位置のブロックに英字と日本語が並ぶと、以前はバイト位置で切って panic していた（v1.2.0 の不具合）
+        let names: Vec<Vec<Block>> = ["20221116_Watanabe Yuko_1", "20221214_PSC提示スライド"]
+            .iter()
+            .map(|n| split(n))
+            .collect();
+        let cols = columns(&names);
+        assert_eq!(cols[0].pattern(), "20221＊");
+        assert_eq!(cols[1].pattern(), "＊");
+        let edits = initial_edits(&cols);
+        assert_eq!(
+            apply(&names, &cols, &edits, Separator::Underscore),
+            ["20221116_Watanabe_Yuko_1", "20221214_PSC提示スライド"]
+        );
+        // 共通の前後が日本語でも、文字の途中で切らない
+        assert_eq!(common_prefix(&["報告書1", "報告書2", "報告"]), "報告");
+        assert_eq!(common_suffix(&["第1課", "第2課", "経理課"]), "課");
+        assert_eq!(common_suffix(&["a", "提示"]), "");
+        assert_eq!(common_prefix(&["e", "é"]), "");
     }
 }
