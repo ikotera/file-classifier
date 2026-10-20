@@ -24,32 +24,11 @@ impl Workspace {
     ) -> Option<AnyElement> {
         let body = match self.dialog.as_ref()? {
             Dialog::Preview(plan) => self.render_preview(plan, theme, cx).into_any_element(),
-            Dialog::AddTag(input) => div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(div().text_sm().child("タグを登録"))
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.bg)
-                        .text_sm()
-                        .child(input.clone()),
-                )
-                .child(div().text_xs().text_color(theme.fg_muted).child(
-                    "英小文字で始まる2文字（英小文字・数字）。日付は y26・r08 のように3文字。語彙の別名や、自動タグのフォルダ名も使えます",
-                ))
-                .child({
-                    let input = input.clone();
-                    dialog_buttons("登録（Enter）", theme, cx, move |this, window, cx| {
-                        let text = input.read(cx).content().to_owned();
-                        this.submit_tags(&text, window, cx);
-                    })
-                })
+            Dialog::Tags(editor) => self
+                .render_tags_editor(editor, theme, cx)
+                .into_any_element(),
+            Dialog::AliasChoice(choice) => self
+                .render_alias_choice(choice, theme, cx)
                 .into_any_element(),
             Dialog::Settings(state) => self.render_settings(state, theme, cx).into_any_element(),
         };
@@ -71,7 +50,12 @@ impl Workspace {
                             this.confirm_dialog(window, cx)
                         }))
                         .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                            this.close_dialog(window, cx)
+                            // エイリアスの問い合わせの Esc は「紐付けない」（残りのフォルダは続けて尋ねる）
+                            if matches!(this.dialog, Some(Dialog::AliasChoice(_))) {
+                                this.choose_alias(None, window, cx)
+                            } else {
+                                this.close_dialog(window, cx)
+                            }
                         }))
                         .w(px(680.0))
                         .max_h(gpui::relative(0.8))
@@ -310,10 +294,22 @@ impl Workspace {
             )
     }
 
+    /// Enter（入力欄の外）: 確認画面なら実行、タグの管理なら保存、エイリアスの問い合わせでは何もしない。
     pub(crate) fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Dialog::Preview(plan)) = self.dialog.take() {
-            self.close_dialog(window, cx);
-            self.execute(plan, window, cx);
+        match self.dialog.take() {
+            Some(Dialog::Preview(plan)) => {
+                self.close_dialog(window, cx);
+                self.execute(plan, window, cx);
+            }
+            Some(Dialog::Tags(editor)) => {
+                self.dialog = Some(Dialog::Tags(editor));
+                self.save_tags(window, cx);
+            }
+            Some(Dialog::AliasChoice(choice)) => self.dialog = Some(Dialog::AliasChoice(choice)),
+            other => {
+                self.dialog = other;
+                self.close_dialog(window, cx);
+            }
         }
     }
 }
@@ -379,7 +375,7 @@ fn preview_row(item: &PlanItem, theme: &Theme) -> impl IntoElement {
 }
 
 /// 入力画面の下の「キャンセル（Esc）」と実行のボタン（R-023）。
-fn dialog_buttons(
+pub(crate) fn dialog_buttons(
     ok_label: &'static str,
     theme: &Theme,
     cx: &mut Context<Workspace>,

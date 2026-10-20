@@ -46,6 +46,9 @@ pub struct TagEntry {
     pub add_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remove_key: Option<String>,
+    /// エイリアス（タグの表示名。入力にも使える。R-089・R-090）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
 }
 
 impl Registry {
@@ -98,8 +101,83 @@ impl Registry {
             name,
             add_key,
             remove_key,
+            alias: None,
         });
         true
+    }
+
+    /// 登録済みのタグのエイリアス（空なら外す）。登録されていなければ何もしない。
+    pub fn set_alias(&mut self, tag: &TagName, alias: Option<&str>) -> bool {
+        let Some(entry) = self.tags.iter_mut().find(|t| t.name == *tag) else {
+            return false;
+        };
+        entry.alias = alias
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned);
+        true
+    }
+
+    /// 登録済みのタグのエイリアス。
+    pub fn alias_of(&self, tag: &TagName) -> Option<&str> {
+        self.tags
+            .iter()
+            .find(|t| t.name == *tag)
+            .and_then(|t| t.alias.as_deref())
+    }
+
+    /// エイリアスからタグを引く（入力の解決用）。
+    pub fn tag_for_alias(&self, alias: &str) -> Option<TagName> {
+        let alias = alias.trim();
+        self.tags
+            .iter()
+            .find(|t| t.alias.as_deref() == Some(alias))
+            .map(|t| t.name.clone())
+    }
+
+    /// タグの一覧をまとめて差し替える（タグの管理の画面の保存。R-089）。
+    /// `rows` は（変更前のタグ名（新しく足した行なら `None`）、タグ名、エイリアス）。ショートカットは
+    /// 変更前のタグ名の物を引き継ぎ、新しいタグには空いているキーを割り当てる。
+    /// タグ名の重なり・エイリアスの重なりはエラー（何も変えない）。
+    pub fn replace_tags(
+        &mut self,
+        rows: &[(Option<TagName>, TagName, Option<String>)],
+    ) -> Result<(), String> {
+        let mut names = std::collections::HashSet::new();
+        let mut aliases = std::collections::HashSet::new();
+        for (_, name, alias) in rows {
+            if !names.insert(name.clone()) {
+                return Err(format!("タグ {name} が重なっています"));
+            }
+            if let Some(a) = alias.as_deref().map(str::trim).filter(|a| !a.is_empty())
+                && !aliases.insert(a.to_owned())
+            {
+                return Err(format!("エイリアス「{a}」が重なっています"));
+            }
+        }
+        let old = std::mem::take(&mut self.tags);
+        // 先に引き継ぐ行を入れてから新しい行を足す（新しいタグに、引き継ぐタグのキーを割り当てないため）
+        for (before, name, _) in rows {
+            if let Some(prev) = before
+                .as_ref()
+                .and_then(|b| old.iter().find(|t| t.name == *b))
+            {
+                self.tags.push(TagEntry {
+                    name: name.clone(),
+                    ..prev.clone()
+                });
+            }
+        }
+        for (_, name, _) in rows {
+            self.add_tag(name.clone());
+        }
+        // 画面の並びに揃える
+        self.tags
+            .sort_by_key(|t| rows.iter().position(|(_, n, _)| *n == t.name));
+        for (_, name, alias) in rows {
+            self.set_alias(name, alias.as_deref());
+        }
+        Ok(())
     }
 
     /// Locations に場所を追加する。登録済みなら何もしない。
@@ -257,5 +335,43 @@ mod tests {
             r.ordered_locations(all(&["h", "i", "m", "x"])),
             all(&["m", "h", "i", "x"])
         );
+    }
+
+    #[test]
+    fn aliases_and_replacing_tags() {
+        let mut r = Registry::default();
+        r.add_tag(t("wk"));
+        r.add_tag(t("ag"));
+        assert!(r.set_alias(&t("wk"), Some(" work ")));
+        assert_eq!(r.alias_of(&t("wk")), Some("work"));
+        assert_eq!(r.tag_for_alias("work"), Some(t("wk")));
+        assert!(!r.set_alias(&t("zz"), Some("x")));
+        let wk_key = r.tags[0].add_key.clone();
+        // 名前を変え、エイリアスを付け替え、1つ消して1つ足す。ショートカットは引き継ぐ
+        r.replace_tags(&[
+            (None, t("tx"), None),
+            (Some(t("wk")), t("wo"), Some("仕事".into())),
+        ])
+        .unwrap();
+        assert_eq!(r.tags.len(), 2);
+        assert_eq!(r.tags[1].name, t("wo"));
+        assert_eq!(r.tags[1].add_key, wk_key);
+        assert_eq!(r.alias_of(&t("wo")), Some("仕事"));
+        assert_eq!(r.tags[0].name, t("tx"));
+        // 新しいタグには、引き継いだタグと違うキーが付く
+        assert!(r.tags[0].add_key.is_some() && r.tags[0].add_key != wk_key);
+        // 重なりはエラーで、何も変えない
+        assert!(
+            r.replace_tags(&[
+                (None, t("aa"), Some("x".into())),
+                (None, t("bb"), Some("x".into()))
+            ])
+            .is_err()
+        );
+        assert!(
+            r.replace_tags(&[(None, t("aa"), None), (None, t("aa"), None)])
+                .is_err()
+        );
+        assert_eq!(r.tags.len(), 2);
     }
 }

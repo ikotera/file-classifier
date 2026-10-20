@@ -149,8 +149,10 @@ const INDENT: f32 = 16.0;
 pub(crate) enum Dialog {
     /// 実行前の確認（§6.2 プレビュー）。
     Preview(Plan),
-    /// タグの登録（名前の入力）。
-    AddTag(Entity<TextInput>),
+    /// タグとエイリアスの管理（R-089）。
+    Tags(Box<crate::tags_editor::TagsEditor>),
+    /// エイリアスを紐付けるタグの問い合わせ（R-090）。
+    AliasChoice(Box<crate::tags_editor::AliasChoice>),
     /// 設定画面（R-026・R-069）。
     Settings(Box<crate::search_engines::SettingsState>),
 }
@@ -1066,11 +1068,7 @@ impl Workspace {
 
     /// タグの表示名: 結び付いたフォルダ名か語彙の label があれば「名前 (tg)」、無ければタグ名。
     pub(crate) fn tag_display(&self, tag: &TagName) -> String {
-        let alias = self
-            .aliases
-            .label(tag)
-            .map(str::to_owned)
-            .or_else(|| self.vocab.get(tag).and_then(|i| i.label.clone()));
+        let alias = self.tag_alias(tag);
         match alias {
             Some(a) => format!("{a} ({tag})"),
             None => tag.to_string(),

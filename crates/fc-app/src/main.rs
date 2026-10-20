@@ -13,6 +13,7 @@ mod preview_pane;
 mod rename_editor;
 mod search_engines;
 mod sidebar;
+mod tags_editor;
 mod text_input;
 mod theme;
 mod tree;

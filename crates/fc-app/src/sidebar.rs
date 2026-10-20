@@ -11,13 +11,12 @@ use std::path::Path;
 
 use fc_core::TaggedName;
 use gpui::{
-    AppContext, Context, Focusable, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
-use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::Theme;
-use crate::workspace::{Dialog, KeySlot, ROW_REMS, Workspace, shortcut_label};
+use crate::workspace::{KeySlot, ROW_REMS, Workspace, shortcut_label};
 
 /// 左ペインの区分（並べ替えは同じ区分の中だけ。R-080）。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,33 +223,57 @@ impl Workspace {
             );
         }
 
-        // タグ
-        pane = pane.child(header(
-            "タグ",
-            plus("add-tag")
-                .tooltip(tip("タグを登録", None))
-                .on_click(cx.listener(|this, _, window, cx| this.open_add_tag(window, cx))),
-        ));
+        // Tags（見出しのクリックでタグとエイリアスの管理。R-088・R-089）
+        pane = pane.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .pt_3()
+                .pb_1()
+                .child(
+                    div()
+                        .id("tags-header")
+                        .px_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.fg_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.hover))
+                        .child("Tags")
+                        .tooltip(tip("クリック: タグとエイリアスの一覧・編集・追加", None))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_tags_editor(window, cx)),
+                        ),
+                )
+                // ＋: 右ペインで選んだフォルダのタグを、フォルダ名をエイリアスにして追加（R-090）
+                .child(
+                    plus("add-tag")
+                        .tooltip(tip("右ペインで選んだフォルダのタグを追加", None))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.add_folder_tags(window, cx)),
+                        ),
+                ),
+        );
         if self.registry.tags.is_empty() {
-            pane = pane.child(hint("＋ でタグを登録", theme));
+            pane = pane.child(hint("＋ で選んだフォルダのタグを追加", theme));
         }
         for (ix, t) in self.registry.tags.iter().enumerate() {
             let add = t.name.clone();
             let show = t.name.clone();
             let remove = t.name.clone();
             let showing = self.search.as_ref().and_then(|s| s.tag.as_ref()) == Some(&t.name);
-            // 表示名: 語彙の label、無ければ自動タグのフォルダ名（R-027）。異なるフォルダ名があれば ⚠
+            // 異なるフォルダ名があれば ⚠（R-028）
             let conflict = self
                 .aliases
                 .conflicts()
                 .iter()
                 .any(|(tag, _)| *tag == t.name);
-            // 表示名は、タグに結び付いたフォルダ名（例: work{wk} なら work）。無ければ語彙の label、それも無ければタグ名
-            let alias = self
-                .aliases
-                .label(&t.name)
-                .map(str::to_owned)
-                .or_else(|| self.vocab.get(&t.name).and_then(|i| i.label.clone()));
+            // 表示名はエイリアス（登録したエイリアス → タグが1つだけのフォルダの名前 → 語彙の label。R-089）。
+            // 無ければタグ名
+            let alias = self.tag_alias(&t.name);
             let name = alias.clone().unwrap_or_else(|| t.name.to_string());
             let name = if conflict {
                 format!("⚠ {name}")
@@ -550,78 +573,6 @@ impl Workspace {
             .count();
         self.save_registry(cx);
         self.set_message(format!("Targets に {added} 件登録しました"), false, cx);
-    }
-
-    fn open_add_tag(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        if self.dialog.is_some() {
-            return;
-        }
-        let theme = Theme::for_appearance(window.appearance());
-        let input = cx.new(|cx| {
-            let mut input = TextInput::new("タグ名（カンマ区切りで複数可）", cx);
-            input.colors = (
-                theme.fg,
-                theme.fg_muted,
-                theme.selection,
-                theme.selection.opacity(0.35),
-            );
-            input
-        });
-        cx.subscribe_in(
-            &input,
-            window,
-            |this, input, event: &TextInputEvent, window, cx| match event {
-                TextInputEvent::Submit => {
-                    let text = input.read(cx).content().to_owned();
-                    this.submit_tags(&text, window, cx);
-                }
-                TextInputEvent::Cancel => this.close_dialog(window, cx),
-                TextInputEvent::Changed => {}
-            },
-        )
-        .detach();
-        window.focus(&input.read(cx).focus_handle(cx));
-        self.dialog = Some(Dialog::AddTag(input));
-        cx.notify();
-    }
-
-    /// 入力されたタグ名（語彙の別名も可）を登録する。不正な名前があれば何も登録しない。
-    pub(crate) fn submit_tags(
-        &mut self,
-        text: &str,
-        window: &mut gpui::Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut tags = Vec::new();
-        for word in text
-            .split([',', '、', ' '])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            match self
-                .vocab
-                .resolve_input(word)
-                .or_else(|| self.aliases.tag_for(word))
-            {
-                Some(tag) => tags.push(tag),
-                None => {
-                    let reason = fc_core::TagName::new(word)
-                        .err()
-                        .map(|e| e.to_string())
-                        .unwrap_or_default();
-                    self.set_message(format!("タグ {word:?} は使えません: {reason}"), true, cx);
-                    return;
-                }
-            }
-        }
-        let added = tags
-            .into_iter()
-            .filter(|t| self.registry.add_tag(t.clone()))
-            .count();
-        self.save_registry(cx);
-        self.close_dialog(window, cx);
-        let msg = format!("タグを {added} 件登録しました");
-        self.set_message(msg, false, cx);
     }
 }
 
