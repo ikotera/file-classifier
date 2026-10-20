@@ -129,6 +129,27 @@ pub fn copy_files_to_clipboard<P: AsRef<Path>>(paths: &[P]) -> bool {
     pasteboard.writeObjects(&NSArray::from_retained_slice(&urls))
 }
 
+/// クリップボードにあるファイル（Finder やこのアプリでコピーした物）のパス。無ければ空（R-095）。
+#[cfg(target_os = "macos")]
+pub fn files_from_clipboard() -> Vec<std::path::PathBuf> {
+    use objc2_app_kit::NSPasteboard;
+    use objc2_foundation::{NSString, NSURL};
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let Some(items) = pasteboard.pasteboardItems() else {
+        return Vec::new();
+    };
+    // NSPasteboardTypeFileURL の値（定数を読むには unsafe が要るので、値で指定する）
+    let file_url = NSString::from_str("public.file-url");
+    items
+        .iter()
+        .filter_map(|item| {
+            let url = item.stringForType(&file_url)?;
+            let url = NSURL::URLWithString(&url)?;
+            url.path().map(|p| std::path::PathBuf::from(p.to_string()))
+        })
+        .collect()
+}
+
 /// 文字列をクリップボードへコピーする。
 #[cfg(target_os = "macos")]
 pub fn copy_text_to_clipboard(text: &str) -> bool {

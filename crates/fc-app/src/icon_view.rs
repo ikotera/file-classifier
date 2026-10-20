@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
-    prelude::FluentBuilder, px, rems,
+    AnyElement, AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Window, div, img, prelude::FluentBuilder, px, rems,
 };
 
 use crate::theme::Theme;
@@ -239,6 +239,13 @@ impl Workspace {
                     row = row.child(
                         div()
                             .id(("cell", ix))
+                            // ドラッグしてフォルダへ落とすと移動する（R-096）
+                            .when_some(self.files_drag(ix), |d, drag| {
+                                d.on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
+                            })
+                            .when(entry.is_dir(), |d| {
+                                self.drop_into(d, entry.path.clone(), &theme, cx)
+                            })
                             .w(rems(cell_w))
                             .h(rems(cell_h))
                             .flex()

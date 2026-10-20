@@ -29,6 +29,45 @@ pub fn move_across(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
+/// `from` を `to` へ複製する（コピーアンドペースト。R-095）。`to` は存在しないこと。
+/// 途中で失敗したら作りかけを消す。
+pub fn copy_item(from: &Path, to: &Path) -> io::Result<()> {
+    if to.symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "複製先が既にあります",
+        ));
+    }
+    copy_tree(from, to).inspect_err(|_| {
+        let _ = remove_any(to);
+    })
+}
+
+/// `dir` の中に `name` の複製を置くときの名前。空いていればそのまま、使われていれば Finder と同じく
+/// 「名前 のコピー」「名前 のコピー 2」…（タグと拡張子の前に入れる）。
+pub fn copy_name(dir: &Path, name: &str, is_dir: bool) -> Option<std::path::PathBuf> {
+    let free = |n: &str| {
+        let p = dir.join(n);
+        p.symlink_metadata().is_err().then_some(p)
+    };
+    if let Some(p) = free(name) {
+        return Some(p);
+    }
+    let parsed = crate::TaggedName::parse(name, is_dir);
+    (1..1000).find_map(|k| {
+        let suffix = if k == 1 {
+            " のコピー".to_owned()
+        } else {
+            format!(" のコピー {k}")
+        };
+        let candidate = match &parsed {
+            Some(t) => crate::filename::format_name(&format!("{}{suffix}", t.base), &t.tags, t.ext),
+            None => format!("{name}{suffix}"),
+        };
+        free(&candidate)
+    })
+}
+
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     let meta = from.symlink_metadata()?;
     let ft = meta.file_type();
@@ -119,5 +158,35 @@ mod tests {
         // 元が無い → 失敗し、移動先は作られない
         assert!(move_across(&r.join("nope"), &r.join("c")).is_err());
         assert!(!r.join("c").exists());
+    }
+
+    #[test]
+    fn copy_with_finder_style_names() {
+        let d = crate::test_util::tempdir();
+        let r = d.path();
+        fs::create_dir_all(r.join("束{pj}/中")).unwrap();
+        fs::write(r.join("束{pj}/中/a.txt"), "a").unwrap();
+        fs::write(r.join("報告書{iv}.pdf"), "p").unwrap();
+        // 同じフォルダへの複製は「のコピー」、2つ目は「のコピー 2」
+        let to = copy_name(r, "報告書{iv}.pdf", false).unwrap();
+        assert_eq!(to, r.join("報告書 のコピー{iv}.pdf"));
+        copy_item(&r.join("報告書{iv}.pdf"), &to).unwrap();
+        assert_eq!(
+            copy_name(r, "報告書{iv}.pdf", false).unwrap(),
+            r.join("報告書 のコピー 2{iv}.pdf")
+        );
+        let dir_to = copy_name(r, "束{pj}", true).unwrap();
+        copy_item(&r.join("束{pj}"), &dir_to).unwrap();
+        assert_eq!(
+            fs::read_to_string(r.join("束 のコピー{pj}/中/a.txt")).unwrap(),
+            "a"
+        );
+        // 別のフォルダへは同じ名前のまま。既にあれば失敗する
+        fs::create_dir(r.join("別")).unwrap();
+        assert_eq!(
+            copy_name(&r.join("別"), "報告書{iv}.pdf", false).unwrap(),
+            r.join("別/報告書{iv}.pdf")
+        );
+        assert!(copy_item(&r.join("報告書{iv}.pdf"), &to).is_err());
     }
 }

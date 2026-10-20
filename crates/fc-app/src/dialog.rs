@@ -267,6 +267,16 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_folders_first(cx))),
             )
+            .child(div().text_sm().text_color(theme.fg_muted).child("操作"))
+            .child(
+                checkbox(
+                    "confirm",
+                    "移動・タグの編集などの前に確認画面を出す（スキップや警告があるときは常に出す）",
+                    self.confirm_enabled(),
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_confirm(cx))),
+            )
             .child(div().text_sm().child("ファミリー"))
             .child(list)
             .child(self.render_search_engines(state, theme, cx));

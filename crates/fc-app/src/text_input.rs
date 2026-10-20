@@ -31,11 +31,15 @@ actions!(
         Cut,
         Copy,
         Submit,
-        Cancel
+        Cancel,
+        Up,
+        Down
     ]
 );
 
 const CONTEXT: &str = "TextInput";
+/// 行のように扱う欄（[`TextInput::vertical_nav`]）に足す文脈名。
+const VERTICAL_CONTEXT: &str = "VerticalTextInput";
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some(CONTEXT);
@@ -55,6 +59,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Submit, ctx),
         KeyBinding::new("escape", Cancel, ctx),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, ctx),
+        // ↑↓は行のように扱う欄だけで受ける（検索欄などでは一覧の移動に使う。R-097）
+        KeyBinding::new("up", Up, Some(VERTICAL_CONTEXT)),
+        KeyBinding::new("down", Down, Some(VERTICAL_CONTEXT)),
     ]);
 }
 
@@ -64,6 +71,12 @@ pub enum TextInputEvent {
     Cancel,
     /// 確定した内容が変わった（変換中の文字の変化では送らない）。
     Changed,
+    /// 上下の欄へ移る（[`TextInput::vertical_nav`] のときだけ。R-097）。`column` は移った先のカーソルの
+    /// 位置（文字数）。←で先頭から前の欄の末尾へ移るときは `usize::MAX`、→で末尾から次の欄の先頭へは 0。
+    Vertical {
+        down: bool,
+        column: usize,
+    },
 }
 
 pub struct TextInput {
@@ -80,6 +93,9 @@ pub struct TextInput {
     is_selecting: bool,
     /// 文字色・プレースホルダー色・カーソル色・選択範囲の色。
     pub colors: (Hsla, Hsla, Hsla, Hsla),
+    /// 複数の欄をテキストエディタの行のように扱うか（↑↓と、行頭・行末での←→で隣の欄へ移る。R-097）。
+    /// オフなら↑↓は親へ渡す。
+    pub vertical_nav: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -97,6 +113,7 @@ impl TextInput {
             last_bounds: None,
             scroll_x: px(0.),
             is_selecting: false,
+            vertical_nav: false,
             colors: (
                 gpui::black(),
                 gpui::opaque_grey(0.5, 1.0),
@@ -128,7 +145,47 @@ impl TextInput {
         cx.emit(TextInputEvent::Cancel);
     }
 
+    /// 今のカーソルの位置（先頭からの文字数）。
+    fn cursor_column(&self) -> usize {
+        self.content[..self.cursor_offset()].chars().count()
+    }
+
+    /// カーソルを `column` 文字目（超えていれば末尾）へ移す（上下の欄から移ってきたとき。R-097）。
+    pub fn set_cursor_column(&mut self, column: usize, cx: &mut Context<Self>) {
+        let offset = self
+            .content
+            .char_indices()
+            .nth(column)
+            .map_or(self.content.len(), |(i, _)| i);
+        self.move_to(offset, cx);
+    }
+
+    fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.vertical_nav {
+            return cx.propagate();
+        }
+        let column = self.cursor_column();
+        cx.emit(TextInputEvent::Vertical {
+            down: false,
+            column,
+        });
+    }
+
+    fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.vertical_nav {
+            return cx.propagate();
+        }
+        let column = self.cursor_column();
+        cx.emit(TextInputEvent::Vertical { down: true, column });
+    }
+
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        if self.vertical_nav && self.selected_range == (0..0) {
+            return cx.emit(TextInputEvent::Vertical {
+                down: false,
+                column: usize::MAX,
+            });
+        }
         if self.selected_range.is_empty() {
             self.move_to(self.previous_boundary(self.cursor_offset()), cx);
         } else {
@@ -137,6 +194,13 @@ impl TextInput {
     }
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        let end = self.content.len();
+        if self.vertical_nav && self.selected_range == (end..end) {
+            return cx.emit(TextInputEvent::Vertical {
+                down: true,
+                column: 0,
+            });
+        }
         if self.selected_range.is_empty() {
             self.move_to(self.next_boundary(self.selected_range.end), cx);
         } else {
@@ -672,7 +736,11 @@ impl Render for TextInput {
         div()
             .flex()
             .w_full()
-            .key_context(CONTEXT)
+            .key_context(if self.vertical_nav {
+                concat!("TextInput", " ", "VerticalTextInput")
+            } else {
+                CONTEXT
+            })
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -682,6 +750,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::up))
+            .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::show_character_palette))

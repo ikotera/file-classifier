@@ -35,6 +35,11 @@ pub struct UiState {
     pub appearance: Appearance,
     /// 名前で検索するときの検索エンジン（R-069）。
     pub search: SearchEngines,
+    /// 移動・タグの編集などの前に確認画面を出すか（R-094。設定画面で変える）。`None` なら `config.toml` の
+    /// `confirm` に従う。
+    pub confirm: Option<bool>,
+    /// 左ペインの Targets のツリーで開いているフォルダ（R-091）。
+    pub targets_expanded: HashSet<PathBuf>,
 }
 
 /// 登録した検索エンジンと、そのうち既定のもの（R-069。設定画面で変える）。
@@ -179,6 +184,8 @@ impl Default for UiState {
             selections: HashMap::new(),
             appearance: Appearance::default(),
             search: SearchEngines::default(),
+            confirm: None,
+            targets_expanded: HashSet::new(),
         }
     }
 }

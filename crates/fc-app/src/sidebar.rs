@@ -156,13 +156,16 @@ impl Workspace {
         }
         for (ix, f) in self.registry.folders.iter().enumerate() {
             let path = f.path.clone();
-            let open_path = path.clone();
+            let toggle_path = path.clone();
+            let drop_path = path.clone();
             let active = path == self.current;
             let missing = !path.is_dir();
             pane = pane.child(
                 div()
                     .id(("folder", ix))
                     .map(|d| self.sortable(d, Section::Targets, ix, folder_label(&path), theme, cx))
+                    // 右ペインの項目を落とすと、このフォルダへ移動する（R-096）
+                    .map(|d| self.drop_into(d, drop_path, theme, cx))
                     .group("row")
                     .flex()
                     .items_center()
@@ -175,9 +178,10 @@ impl Workspace {
                     .when(active, |d| d.bg(theme.selection_unfocused))
                     .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
                     .tooltip(tip(
-                        "クリック: 開く／右クリック: 選択項目をここへ移動",
+                        "クリック: サブフォルダを開く・閉じる／右クリック: 選択項目をここへ移動",
                         None,
                     ))
+                    .child(self.target_chevron(&path, theme))
                     .child(self.key_badge(KeySlot::Folder(ix), &f.key, theme, cx))
                     .child(crate::file_icons::icon_element(
                         self.icon_for_path(
@@ -208,19 +212,20 @@ impl Workspace {
                             },
                         )),
                     )
-                    // 左クリックでそのフォルダを開き、右クリックで選択項目を移動する（R-032）
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.focus);
-                        this.navigate(open_path.clone(), cx);
-                    }))
-                    .on_mouse_down(
-                        gpui::MouseButton::Right,
+                    // 左クリックでサブフォルダを開く・閉じる（右ペインには表示しない。R-092）。
+                    // 右クリックで選択項目を移動する（R-032）
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.toggle_target(&toggle_path, cx)),
+                    )
+                    .on_mouse_down(gpui::MouseButton::Right, {
+                        let path = path.clone();
                         cx.listener(move |this, _, window, cx| {
                             window.focus(&this.focus);
                             this.move_to(path.clone(), window, cx);
-                        }),
-                    ),
+                        })
+                    }),
             );
+            pane = self.target_children(pane, &path, 1, theme, cx);
         }
 
         // Tags（見出しのクリックでタグとエイリアスの管理。R-088・R-089）
@@ -266,11 +271,13 @@ impl Workspace {
             let remove = t.name.clone();
             let showing = self.search.as_ref().and_then(|s| s.tag.as_ref()) == Some(&t.name);
             // 異なるフォルダ名があれば ⚠（R-028）
-            let conflict = self
-                .aliases
-                .conflicts()
-                .iter()
-                .any(|(tag, _)| *tag == t.name);
+            // エイリアスを登録したタグは、表示名が決まっているので警告しない
+            let conflict = t.alias.is_none()
+                && self
+                    .aliases
+                    .conflicts()
+                    .iter()
+                    .any(|(tag, _)| *tag == t.name);
             // 表示名はエイリアス（登録したエイリアス → タグが1つだけのフォルダの名前 → 語彙の label。R-089）。
             // 無ければタグ名
             let alias = self.tag_alias(&t.name);
@@ -391,6 +398,7 @@ impl Workspace {
                 div()
                     .id(("place", ix))
                     .map(|d| self.sortable(d, Section::Locations, ix, label.clone(), theme, cx))
+                    .map(|d| self.drop_into(d, path.clone(), theme, cx))
                     .group("row")
                     .px_1()
                     .h(gpui::rems(ROW_REMS))
@@ -450,6 +458,169 @@ impl Workspace {
                     ),
             )
             .child(pane)
+    }
+
+    /// Targets のフォルダのサブフォルダ（読み込み済みなら）。
+    fn target_subdirs(&self, path: &Path) -> Option<&Vec<std::path::PathBuf>> {
+        self.target_dirs.get(path)
+    }
+
+    /// Targets のツリーの開閉の印（サブフォルダが無ければ同じ幅の空白）。
+    fn target_chevron(&self, path: &Path, theme: &Theme) -> impl IntoElement {
+        let has = self.target_subdirs(path).is_some_and(|d| !d.is_empty());
+        let expanded = self.ui.targets_expanded.contains(path);
+        div()
+            .w(px(10.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(has, |d| {
+                d.child(
+                    gpui::svg()
+                        .path(crate::assets::CHEVRON_PATH)
+                        .size(px(9.0))
+                        .text_color(theme.fg_muted)
+                        .when(expanded, |s| {
+                            s.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                                std::f32::consts::FRAC_PI_2,
+                            )))
+                        }),
+                )
+            })
+    }
+
+    /// Targets のフォルダを開く・閉じる（サブフォルダがあるときだけ。R-092）。
+    fn toggle_target(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.target_subdirs(path).is_none_or(|d| d.is_empty()) {
+            return;
+        }
+        if !self.ui.targets_expanded.remove(path) {
+            self.ui.targets_expanded.insert(path.to_owned());
+        }
+        self.save_ui();
+        cx.notify();
+    }
+
+    /// 開いている Targets のフォルダの中のサブフォルダの行（ファイルは出さない。R-091）。
+    fn target_children(
+        &self,
+        mut pane: gpui::Stateful<gpui::Div>,
+        path: &Path,
+        depth: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        if !self.ui.targets_expanded.contains(path) || depth > 32 {
+            return pane;
+        }
+        let Some(children) = self.target_subdirs(path).cloned() else {
+            return pane;
+        };
+        for child in children {
+            let id = SharedString::from(format!("target-sub:{}", child.display()));
+            let toggle_path = child.clone();
+            let move_path = child.clone();
+            pane = pane.child(
+                div()
+                    .id(id)
+                    .map(|d| self.drop_into(d, child.clone(), theme, cx))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl(px(4.0 + depth as f32 * 14.0))
+                    .pr_1()
+                    .h(gpui::rems(ROW_REMS))
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(child == self.current, |d| d.bg(theme.selection_unfocused))
+                    .hover(|s| s.bg(theme.hover))
+                    .child(self.target_chevron(&child, theme))
+                    .child(crate::file_icons::icon_element(
+                        self.icon_for_path(
+                            &child,
+                            fc_core::listing::EntryKind::Dir,
+                            crate::file_icons::SMALL_ICON_PX,
+                            cx,
+                        ),
+                        gpui::rems(1.0),
+                        None,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(folder_label(&child)),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.toggle_target(&toggle_path, cx)),
+                    )
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.focus);
+                            this.move_to(move_path.clone(), window, cx);
+                        }),
+                    ),
+            );
+            pane = self.target_children(pane, &child, depth + 1, theme, cx);
+        }
+        pane
+    }
+
+    /// 表示する Targets のフォルダのサブフォルダを、まだ読んでいなければバックグラウンドで読む（描画のたびに呼ぶ）。
+    pub(crate) fn load_target_dirs(&mut self, cx: &mut Context<Self>) {
+        let mut wanted = Vec::new();
+        let mut stack: Vec<std::path::PathBuf> = self
+            .registry
+            .folders
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        while let Some(p) = stack.pop() {
+            match self.target_dirs.get(&p) {
+                Some(children) => {
+                    if self.ui.targets_expanded.contains(&p) {
+                        stack.extend(children.iter().cloned());
+                    }
+                }
+                None => {
+                    if !self.target_loading.contains(&p) {
+                        wanted.push(p);
+                    }
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        self.target_loading.extend(wanted.iter().cloned());
+        let hidden = self.ui.show_hidden;
+        cx.spawn(async move |this, cx| {
+            let lists = cx
+                .background_executor()
+                .spawn(async move {
+                    wanted
+                        .into_iter()
+                        .map(|p| {
+                            let subdirs = subdirs_of(&p, hidden);
+                            (p, subdirs)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                for (p, subdirs) in lists {
+                    this.target_loading.remove(&p);
+                    this.target_dirs.insert(p, subdirs);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 行をドラッグで並べ替えられるようにする（同じ区分の行の上に落とすと、その位置へ動く。R-080）。
@@ -632,4 +803,22 @@ fn location_label(path: &Path) -> SharedString {
             |n| n.to_string_lossy().into_owned(),
         )
         .into()
+}
+
+/// フォルダの直下のサブフォルダ（名前順。シンボリックリンクはたどらない。隠し項目は `hidden` のときだけ）。
+fn subdirs_of(dir: &Path, hidden: bool) -> Vec<std::path::PathBuf> {
+    let mut v: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| hidden || !e.file_name().to_string_lossy().starts_with('.'))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    v.sort_by_cached_key(|p| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    });
+    v
 }

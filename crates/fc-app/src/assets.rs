@@ -74,6 +74,13 @@ const ICONS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // 隠しファイルの表示（目。R-093）
+        "icons/eye.svg",
+        stroke_svg!(
+            r#"<path d="M1.5 8s2.4-4.6 6.5-4.6S14.5 8 14.5 8 12.1 12.6 8 12.6 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>"#
+        ),
+    ),
+    (
         "icons/trash.svg",
         stroke_svg!(
             r#"<path d="M2.5 4.3h11M6 4.3V2.8h4v1.5"/><path d="M3.9 4.3l.7 8.6a1 1 0 0 0 1 .9h4.8a1 1 0 0 0 1-.9l.7-8.6"/><path d="M6.7 6.8v4.6M9.3 6.8v4.6"/>"#

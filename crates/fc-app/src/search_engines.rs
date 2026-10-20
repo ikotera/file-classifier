@@ -64,7 +64,7 @@ impl Workspace {
             |this, _, event: &TextInputEvent, window, cx| match event {
                 TextInputEvent::Submit => this.add_engine(cx),
                 TextInputEvent::Cancel => this.close_dialog(window, cx),
-                TextInputEvent::Changed => {}
+                TextInputEvent::Changed | TextInputEvent::Vertical { .. } => {}
             },
         )
         .detach();

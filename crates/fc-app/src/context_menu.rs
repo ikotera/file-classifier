@@ -22,7 +22,7 @@ use gpui::{
 };
 
 use crate::theme::Theme;
-use crate::workspace::{Job, NewFolder, StartRename, Trash, Workspace};
+use crate::workspace::{CutFiles, Job, NewFolder, PasteFiles, StartRename, Trash, Workspace};
 
 pub(crate) struct ContextMenu {
     /// 開いた位置（ウィンドウ座標）。
@@ -246,11 +246,11 @@ impl Workspace {
             return;
         }
         if fc_mac::copy_files_to_clipboard(&paths) {
+            let n = paths.len();
+            // ⌘V で複製できるよう覚えておく（R-095）
+            self.clip = Some(crate::file_ops::Clip { paths, cut: false });
             self.set_message(
-                format!(
-                    "{} 項目をコピーしました（Finder で貼り付けられます）",
-                    paths.len()
-                ),
+                format!("{n} 項目をコピーしました（⌘V で複製。Finder でも貼り付けられます）"),
                 false,
                 cx,
             );
@@ -380,6 +380,19 @@ impl Workspace {
             "⌘C",
             any,
             |this, _, cx| this.copy_files(cx),
+        ));
+        v.push(MenuEntry::run(
+            format!("カット{n}"),
+            "⌘X",
+            any,
+            |this, w, cx| this.cut_files(&CutFiles, w, cx),
+        ));
+        // 貼り付け: フォルダを1つ選んでいればその中、それ以外は表示中のフォルダ（R-095）
+        v.push(MenuEntry::run(
+            "ペースト",
+            "⌘V",
+            self.clip.is_some() || !fc_mac::files_from_clipboard().is_empty(),
+            |this, w, cx| this.paste_files(&PasteFiles, w, cx),
         ));
         v.push(MenuEntry::run(
             format!("ゴミ箱に入れる{n}"),

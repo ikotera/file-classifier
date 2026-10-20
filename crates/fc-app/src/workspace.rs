@@ -59,6 +59,8 @@ actions!(
         Trash,
         StartRename,
         CopyFiles,
+        CutFiles,
+        PasteFiles,
         NewFolder,
         FocusSearch,
         TogglePreview,
@@ -111,12 +113,17 @@ builtin_keys! {
     "cmd-z" => Undo,
     "cmd-backspace" => Trash,
     "cmd-c" => CopyFiles,
+    // カット・ペースト（Windows と同じ。R-095）
+    "cmd-x" => CutFiles,
+    "cmd-v" => PasteFiles,
     // 新しいフォルダ（選んだフォルダの中、または表示中のフォルダの中。R-082）
     "cmd-b" => NewFolder,
     "cmd-f" => FocusSearch,
     "cmd-1" => ViewList,
     "cmd-2" => ViewIcons,
     "cmd-shift-." => ToggleHidden,
+    // 隠しファイルの表示の切り替え（ツールバーの目のボタン。R-093）
+    "cmd-g" => ToggleHidden,
     "cmd-," => OpenSettings,
     "cmd-t" => TogglePreview,
     // 圧縮・解凍などの実行中の処理を止める（Esc でも止まる。R-065）
@@ -181,6 +188,12 @@ pub struct Workspace {
     pub(crate) folder_selected: bool,
     /// 次に読み直したときに選ぶ項目（圧縮・解凍で作った物、新しいフォルダ。R-079・R-082）。
     pub(crate) select_after_reload: Option<Vec<PathBuf>>,
+    /// このアプリでコピー・カットした項目（R-095）。
+    pub(crate) clip: Option<crate::file_ops::Clip>,
+    /// 左ペインの Targets の各フォルダのサブフォルダ（読み込んだもの。R-091）。
+    pub(crate) target_dirs: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
+    /// 読み込み中の Targets のフォルダ。
+    pub(crate) target_loading: HashSet<PathBuf>,
     /// 開いている名前の変更ウィンドウ（R-084）。
     pub(crate) rename_window: Option<gpui::WindowHandle<crate::rename_editor::RenameEditor>>,
     /// 進み具合を出す時間の掛かる処理（圧縮・解凍など。R-065）。
@@ -331,6 +344,7 @@ impl Workspace {
                     cx.notify();
                 }
                 TextInputEvent::Cancel => this.end_search(window, cx),
+                TextInputEvent::Vertical { .. } => {}
             },
         )
         .detach();
@@ -353,6 +367,9 @@ impl Workspace {
             folder_selected: false,
             select_after_reload: None,
             rename_window: None,
+            clip: None,
+            target_dirs: Default::default(),
+            target_loading: HashSet::new(),
             job: None,
             chain_after: true,
             dialog: None,
@@ -452,6 +469,8 @@ impl Workspace {
     pub(crate) fn reload(&mut self, renames: Vec<(PathBuf, PathBuf)>, cx: &mut Context<Self>) {
         let map = |p: &Path| map_path(p, &renames);
         self.current = map(&self.current);
+        // 左ペインの Targets のツリーは読み直す（作った・消した・移したフォルダを反映する）
+        self.target_dirs.clear();
         // 表示中のフォルダ自体をゴミ箱へ移したときなどは、残っている一番近い親を表示する
         if !self.current.is_dir()
             && let Some(dir) = self.current.ancestors().find(|p| p.is_dir())
@@ -685,7 +704,13 @@ impl Workspace {
                 self.aliases.add_folder(&row.entry.path);
             }
         }
-        let conflicts = self.aliases.conflicts();
+        // エイリアスを登録したタグは、表示名が決まっているので知らせない
+        let conflicts: Vec<_> = self
+            .aliases
+            .conflicts()
+            .into_iter()
+            .filter(|(t, _)| self.registry.alias_of(t).is_none())
+            .collect();
         if conflicts.len() > self.alias_conflicts_seen {
             let text: Vec<String> = conflicts
                 .iter()
@@ -918,7 +943,7 @@ impl Workspace {
                         cx,
                     );
                 } else if skipped > 0
-                    || (this.config.confirm && !confirmed)
+                    || (this.confirm_enabled() && !confirmed)
                     || plan.items.iter().any(|i| !i.issues.is_empty())
                 {
                     // スキップがあるときは理由を見せるため、確認なしの設定でも確認画面を出す
@@ -1746,6 +1771,18 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_preview(&TogglePreview, w, cx))),
             )
+            // 隠しファイルの表示の切り替え（R-093）
+            .child(
+                round(
+                    "hidden",
+                    "icons/eye.svg",
+                    "隠しファイル・フォルダを表示／隠す",
+                    Some("⌘G"),
+                    true,
+                    self.ui.show_hidden,
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_hidden(&ToggleHidden, w, cx))),
+            )
             // 検索欄（Finder と同じく両端が半円の形）
             .child(
                 div()
@@ -1845,9 +1882,12 @@ impl Workspace {
                     None,
                 )
             });
+            let drop_path = path.clone();
             bar = bar.child(
                 div()
                     .id(("crumb", i))
+                    // 項目を落とすと、その場所へ移動する（R-096）
+                    .when_some(drop_path, |d, p| self.drop_into(d, p, theme, cx))
                     .flex()
                     .items_center()
                     .gap_1()
@@ -2212,6 +2252,18 @@ impl Workspace {
     }
 
     /// フォルダを先に並べるかを切り替える（R-041）。
+    /// 移動・タグの編集などの前に確認画面を出すか（R-094）。設定画面の値、無ければ `config.toml`。
+    /// スキップや警告がある計画は、これがオフでも確認画面を出す。
+    pub(crate) fn confirm_enabled(&self) -> bool {
+        self.ui.confirm.unwrap_or(self.config.confirm)
+    }
+
+    pub(crate) fn toggle_confirm(&mut self, cx: &mut Context<Self>) {
+        self.ui.confirm = Some(!self.confirm_enabled());
+        self.save_ui();
+        cx.notify();
+    }
+
     pub(crate) fn toggle_folders_first(&mut self, cx: &mut Context<Self>) {
         self.ui.appearance.folders_first = !self.ui.appearance.folders_first;
         self.save_ui();
@@ -2268,7 +2320,7 @@ impl Workspace {
         } else {
             "隠します"
         };
-        self.set_message(format!("隠しファイル・フォルダを{state}（⌘⇧.）"), false, cx);
+        self.set_message(format!("隠しファイル・フォルダを{state}（⌘G）"), false, cx);
         self.reload(Vec::new(), cx);
     }
 
@@ -2324,6 +2376,13 @@ impl Workspace {
                     .text_sm()
                     .text_color(fg)
                     .when_some(bg, |d, bg| d.bg(bg));
+                // 行をドラッグしてフォルダへ落とすと移動する（R-096）
+                if let Some(drag) = self.files_drag(ix) {
+                    line = line.on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()));
+                }
+                if entry.is_dir() {
+                    line = self.drop_into(line, entry.path.clone(), &theme, cx);
+                }
                 for col in &order {
                     let cell = self.column_cell(*col);
                     let cell = match col {
@@ -2539,6 +2598,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         self.flush_released_images(window, cx);
+        self.load_target_dirs(cx);
         let icons = self.view_mode == crate::icon_view::ViewMode::Icons;
         let list = if icons {
             self.icon_cols = self.icon_columns(window);
@@ -2627,6 +2687,8 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &CancelJob, _, cx| this.cancel_job(cx)))
             .on_action(cx.listener(Self::new_folder))
+            .on_action(cx.listener(Self::cut_files))
+            .on_action(cx.listener(Self::paste_files))
             .on_action(cx.listener(|this, _: &ShowVersion, _, cx| {
                 this.set_message(
                     format!("file-classifier {}", env!("CARGO_PKG_VERSION")),

@@ -267,6 +267,8 @@ impl RenameEditor {
         cx: &mut Context<Self>,
     ) -> Entity<TextInput> {
         let input = Self::input("", &self.current[i], window, cx);
+        // 元の名前の欄は、テキストエディタの行のように↑↓←→で行き来する（R-097）
+        input.update(cx, |input, _| input.vertical_nav = true);
         cx.subscribe_in(
             &input,
             window,
@@ -281,6 +283,17 @@ impl RenameEditor {
                 }
                 TextInputEvent::Submit => this.commit_rename(window, cx),
                 TextInputEvent::Cancel => window.remove_window(),
+                TextInputEvent::Vertical { down, column } => {
+                    let next = if *down {
+                        i.checked_add(1)
+                    } else {
+                        i.checked_sub(1)
+                    };
+                    if let Some(target) = next.and_then(|n| this.originals.get(n)).cloned() {
+                        target.update(cx, |t, cx| t.set_cursor_column(*column, cx));
+                        window.focus(&target.read(cx).focus_handle(cx));
+                    }
+                }
             },
         )
         .detach();
@@ -319,6 +332,7 @@ impl RenameEditor {
             window,
             |this, _, event: &TextInputEvent, window, cx| match event {
                 TextInputEvent::Changed => cx.notify(),
+                TextInputEvent::Vertical { .. } => {}
                 TextInputEvent::Submit => this.commit_rename(window, cx),
                 TextInputEvent::Cancel => window.remove_window(),
             },

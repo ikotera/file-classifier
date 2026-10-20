@@ -61,7 +61,7 @@ pub struct FolderAliases {
 }
 
 impl FolderAliases {
-    /// フォルダを1つ調べ、自動タグのフォルダなら名前を記録する。
+    /// フォルダを1つ調べ、タグが1つだけで、そのタグを親から継承していなければ、名前を記録する。
     pub fn add_folder(&mut self, dir: &Path) {
         let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
             return;
@@ -69,8 +69,18 @@ impl FolderAliases {
         let Some(parsed) = TaggedName::parse(name, true) else {
             return;
         };
+        // 親フォルダから継承したタグ（親にも同じタグがある）は、そのフォルダが名付けたタグではないので扱わない
+        // （継承したサブフォルダの名前が別名として集まり、⚠ になっていた。R-091）
+        let inherited = |tag: &TagName| {
+            dir.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .and_then(|n| TaggedName::parse(n, true))
+                .is_some_and(|p| p.tags.contains(tag))
+        };
         if let [tag] = parsed.tags.as_slice()
             && !parsed.base.trim().is_empty()
+            && !inherited(tag)
         {
             self.names
                 .entry(tag.clone())
@@ -247,6 +257,13 @@ mod tests {
             vec![(t("wk"), vec!["仕事".to_owned(), "業務".to_owned()])]
         );
         assert_eq!(a.label(&t("wk")), None);
+        // 親から継承したタグのフォルダの名前は別名にしない
+        let mut b = FolderAliases::default();
+        b.add_folder(Path::new("/x/work{wk}"));
+        b.add_folder(Path::new("/x/work{wk}/toronto{ut_wk}/Deconvolution{wk}"));
+        b.add_folder(Path::new("/x/work{wk}/sub{wk}"));
+        assert!(b.conflicts().is_empty());
+        assert_eq!(b.label(&t("wk")), Some("work"));
     }
 
     #[test]
