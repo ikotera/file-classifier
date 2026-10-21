@@ -3,8 +3,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod autotag;
+pub mod backup;
 pub mod blocks;
 pub mod config;
+pub mod errlog;
 pub mod exclude;
 pub mod exec;
 pub mod filename;

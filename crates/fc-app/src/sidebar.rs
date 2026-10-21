@@ -1,11 +1,11 @@
-//! 左ペイン: Targets（移動先フォルダ）・タグ（ショートカット付き）・Locations（R-001〜R-003、R-031〜R-033）。
+//! 左ペイン: Targets（移動先フォルダ）・Locations（R-001〜R-003、R-031〜R-033）。タグの一覧と管理は
+//! 別のウィンドウ（[`crate::tags_window`]。R-110）。
 //!
 //! - フォルダアイコンのクリック: そのフォルダを右ペインに表示する（R-003）。
 //! - フォルダ名のクリック: 右ペインの選択項目をそのフォルダへ移動する（R-002）。
-//! - タグのクリック: そのタグの項目を一覧する（仮想フォルダ）。右クリックで選択項目に付ける。「−」で外す。
 //! - ショートカットの表示（アイコンの左。R-049）のクリック: 入力モードになり、次に押したキーを割り当てる（R-004）。
 //!   タグを外すショートカットは表示しない（R-049。割り当て済みのキーは引き続き使える）。
-//! - Targets・タグ・Locations の項目は、ドラッグして同じ区分の中で並べ替えられる（R-080）。
+//! - Targets・Locations の項目は、ドラッグして同じ区分の中で並べ替えられる（R-080・R-109）。
 
 use std::path::Path;
 
@@ -22,7 +22,6 @@ use crate::workspace::{KeySlot, ROW_REMS, Workspace, shortcut_label};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
     Targets,
-    Tags,
     Locations,
 }
 
@@ -63,9 +62,6 @@ impl Workspace {
         let moved = match section {
             Section::Targets => {
                 fc_core::registry::Registry::move_item(&mut self.registry.folders, from, to)
-            }
-            Section::Tags => {
-                fc_core::registry::Registry::move_item(&mut self.registry.tags, from, to)
             }
             Section::Locations => {
                 let mut order: Vec<std::path::PathBuf> = self
@@ -163,9 +159,18 @@ impl Workspace {
             pane = pane.child(
                 div()
                     .id(("folder", ix))
-                    .map(|d| self.sortable(d, Section::Targets, ix, folder_label(&path), theme, cx))
-                    // 右ペインの項目を落とすと、このフォルダへ移動する（R-096）
-                    .map(|d| self.drop_into(d, drop_path, theme, cx))
+                    // 並べ替え（R-080・R-109）と、右ペインの項目を落とすとこのフォルダへ移動（R-096）
+                    .map(|d| {
+                        self.sortable(
+                            d,
+                            Section::Targets,
+                            ix,
+                            folder_label(&path),
+                            Some(drop_path),
+                            theme,
+                            cx,
+                        )
+                    })
                     .group("row")
                     .flex()
                     .items_center()
@@ -228,156 +233,6 @@ impl Workspace {
             pane = self.target_children(pane, &path, 1, theme, cx);
         }
 
-        // Tags（見出しのクリックでタグとエイリアスの管理。R-088・R-089）
-        pane = pane.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px_2()
-                .pt_3()
-                .pb_1()
-                .child(
-                    div()
-                        .id("tags-header")
-                        .px_1()
-                        .rounded_sm()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.fg_muted)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.hover))
-                        .child("Tags")
-                        .tooltip(tip("クリック: タグとエイリアスの一覧・編集・追加", None))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.open_tags_editor(window, cx)),
-                        ),
-                )
-                // ＋: 右ペインで選んだフォルダのタグを、フォルダ名をエイリアスにして追加（R-090）
-                .child(
-                    plus("add-tag")
-                        .tooltip(tip("右ペインで選んだフォルダのタグを追加", None))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.add_folder_tags(window, cx)),
-                        ),
-                ),
-        );
-        if self.registry.tags.is_empty() {
-            pane = pane.child(hint("＋ で選んだフォルダのタグを追加", theme));
-        }
-        for (ix, t) in self.registry.tags.iter().enumerate() {
-            let add = t.name.clone();
-            let show = t.name.clone();
-            let remove = t.name.clone();
-            let showing = self.search.as_ref().and_then(|s| s.tag.as_ref()) == Some(&t.name);
-            // 異なるフォルダ名があれば ⚠（R-028）
-            // エイリアスを登録したタグは、表示名が決まっているので警告しない
-            let conflict = t.alias.is_none()
-                && self
-                    .aliases
-                    .conflicts()
-                    .iter()
-                    .any(|(tag, _)| *tag == t.name);
-            // 表示名はエイリアス（登録したエイリアス → タグが1つだけのフォルダの名前 → 語彙の label。R-089）。
-            // 無ければタグ名
-            let alias = self.tag_alias(&t.name);
-            let name = alias.clone().unwrap_or_else(|| t.name.to_string());
-            let name = if conflict {
-                format!("⚠ {name}")
-            } else {
-                name
-            };
-            let drag_label: SharedString = name.clone().into();
-            pane = pane.child(
-                div()
-                    .id(("tag", ix))
-                    .map(|d| self.sortable(d, Section::Tags, ix, drag_label, theme, cx))
-                    .group("row")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_1()
-                    .h(gpui::rems(ROW_REMS))
-                    .rounded_md()
-                    .text_sm()
-                    .cursor_pointer()
-                    .when(showing, |d| d.bg(theme.selection_unfocused))
-                    .when(!showing, |d| d.hover(|s| s.bg(theme.hover)))
-                    .tooltip(tip(
-                        "クリック: 一覧（仮想フォルダ）／右クリック: 選択項目に付与",
-                        None,
-                    ))
-                    .child(self.key_badge(KeySlot::TagAdd(ix), &t.add_key, theme, cx))
-                    // タグは仮想フォルダとして、Finder のスマートフォルダのアイコンで示す（R-039）
-                    .child(crate::file_icons::icon_element(
-                        self.smart_folder_icon(cx),
-                        gpui::rems(1.0),
-                        None,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(div().truncate().text_color(theme.fg).child(name))
-                            // 別名で表示しているときは、どのタグかを小さく添える
-                            .when(alias.is_some(), |d| {
-                                d.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(theme.fg_muted)
-                                        .child(t.name.to_string()),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(("tag-remove", ix))
-                            .flex()
-                            .items_center()
-                            .gap_0p5()
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(theme.fg_muted)
-                            .hover(|s| s.bg(theme.border))
-                            .tooltip(tip("選択項目からこのタグを外す", None))
-                            .child("−")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                window.focus(&this.focus);
-                                this.remove_tags(vec![remove.clone()], window, cx);
-                            })),
-                    )
-                    .child(
-                        remove_button(("unregister-tag", ix), theme).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.capturing = None;
-                                this.registry.tags.remove(ix);
-                                this.save_registry(cx);
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    // 左クリックでそのタグの項目を索引から一覧し、右クリックで選択項目に付与する（R-033）
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.focus);
-                        this.open_tag(show.clone(), cx);
-                    }))
-                    .on_mouse_down(
-                        gpui::MouseButton::Right,
-                        cx.listener(move |this, _, window, cx| {
-                            window.focus(&this.focus);
-                            this.add_tags(vec![add.clone()], window, cx);
-                        }),
-                    ),
-            );
-        }
-
         // Locations（既定はホーム・iCloud Drive・Macintosh HD。＋で追加。R-031）
         pane = pane.child(header(
             "Locations",
@@ -397,8 +252,17 @@ impl Workspace {
             pane = pane.child(
                 div()
                     .id(("place", ix))
-                    .map(|d| self.sortable(d, Section::Locations, ix, label.clone(), theme, cx))
-                    .map(|d| self.drop_into(d, path.clone(), theme, cx))
+                    .map(|d| {
+                        self.sortable(
+                            d,
+                            Section::Locations,
+                            ix,
+                            label.clone(),
+                            Some(path.clone()),
+                            theme,
+                            cx,
+                        )
+                    })
                     .group("row")
                     .px_1()
                     .h(gpui::rems(ROW_REMS))
@@ -624,15 +488,23 @@ impl Workspace {
     }
 
     /// 行をドラッグで並べ替えられるようにする（同じ区分の行の上に落とすと、その位置へ動く。R-080）。
+    #[allow(clippy::too_many_arguments)]
     fn sortable(
         &self,
         row: gpui::Stateful<gpui::Div>,
         section: Section,
         ix: usize,
         label: SharedString,
+        drop_dest: Option<std::path::PathBuf>,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        // 右ペインの項目を落とす先にもなる行は、移動の処理も付け、判定を1つにまとめる
+        // （GPUI の can_drop は要素に1つしか持てない。R-109）
+        let row = match &drop_dest {
+            Some(dest) => self.files_drop_handlers(row, dest.clone(), theme, cx),
+            None => row,
+        };
         let theme = *theme;
         row.on_drag(SidebarDrag { section, ix, label }, |d, _, _, cx| {
             cx.new(|_| d.clone())
@@ -641,6 +513,9 @@ impl Workspace {
             value
                 .downcast_ref::<SidebarDrag>()
                 .is_some_and(|d| d.section == section)
+                || drop_dest
+                    .as_deref()
+                    .is_some_and(|dest| crate::file_ops::can_drop_files(value, dest))
         })
         .drag_over::<SidebarDrag>(move |s, _, _, _| {
             s.bg(theme.hover).border_t_2().border_color(theme.selection)

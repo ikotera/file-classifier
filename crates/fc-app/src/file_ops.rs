@@ -207,14 +207,23 @@ impl Workspace {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let theme = *theme;
         let check = dest.clone();
-        el.can_drop(move |value, _, _| {
-            value
-                .downcast_ref::<FilesDrag>()
-                .is_some_and(|d| d.paths.iter().all(|p| !check.starts_with(p)))
-        })
-        .drag_over::<FilesDrag>(move |s, _, _, _| {
+        self.files_drop_handlers(el, dest, theme, cx)
+            .can_drop(move |value, _, _| can_drop_files(value, &check))
+    }
+
+    /// 項目を落としたときの移動の処理だけを付ける（`can_drop` は付けない）。GPUI の `can_drop` は要素に1つしか
+    /// 持てず、後から付けた物が前の物を置き換えるため、左ペインの並べ替えと併せるときは呼び出し側で
+    /// [`can_drop_files`] を含めた判定を付ける（R-109）。
+    pub(crate) fn files_drop_handlers(
+        &self,
+        el: gpui::Stateful<gpui::Div>,
+        dest: PathBuf,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = *theme;
+        el.drag_over::<FilesDrag>(move |s, _, _, _| {
             s.bg(theme.selection.opacity(0.25))
                 .border_color(theme.selection)
         })
@@ -229,6 +238,13 @@ impl Workspace {
             );
         }))
     }
+}
+
+/// ドラッグ中の物が、`dest` へ移せる項目（`dest` 自身やその親を含まない）か。
+pub(crate) fn can_drop_files(value: &dyn std::any::Any, dest: &Path) -> bool {
+    value
+        .downcast_ref::<FilesDrag>()
+        .is_some_and(|d| d.paths.iter().all(|p| !dest.starts_with(p)))
 }
 
 /// 1つの項目を `dest` の中へ複製し、作った物のパスを返す。

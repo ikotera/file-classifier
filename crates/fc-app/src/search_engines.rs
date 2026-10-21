@@ -22,6 +22,39 @@ pub(crate) struct SettingsState {
     url: Entity<TextInput>,
     /// 登録できなかった理由。
     error: Option<String>,
+    /// 表示中のタブ（R-113）。
+    pub tab: SettingsTab,
+    /// バックアップの追加欄（R-114）。
+    pub backup: crate::backup_view::BackupForm,
+    /// エラーの記録（「エラー」のタブを開いたときに読む。R-112）。
+    pub errors: Vec<fc_core::errlog::LogEntry>,
+}
+
+/// 設定画面のタブ（R-113）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    Appearance,
+    Operation,
+    Backup,
+    Errors,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 4] = [
+        Self::Appearance,
+        Self::Operation,
+        Self::Backup,
+        Self::Errors,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "外見",
+            Self::Operation => "操作",
+            Self::Backup => "バックアップ",
+            Self::Errors => "エラー",
+        }
+    }
 }
 
 impl Workspace {
@@ -33,11 +66,15 @@ impl Workspace {
     ) -> SettingsState {
         let name = self.engine_input("名前（例: Bing）", window, cx);
         let url = self.engine_input("URL（例: https://www.bing.com/search?q=%s）", window, cx);
+        let backup = self.new_backup_form(window, cx);
         SettingsState {
             fonts,
             name,
             url,
             error: None,
+            tab: SettingsTab::Appearance,
+            backup,
+            errors: Vec::new(),
         }
     }
 
@@ -71,10 +108,21 @@ impl Workspace {
         input
     }
 
-    fn settings_state_mut(&mut self) -> Option<&mut SettingsState> {
+    pub(crate) fn settings_state_mut(&mut self) -> Option<&mut SettingsState> {
         match &mut self.dialog {
             Some(Dialog::Settings(s)) => Some(s),
             _ => None,
+        }
+    }
+
+    /// 設定画面のタブを切り替える（R-113）。「エラー」を開いたら記録を読み直す。
+    pub(crate) fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if let Some(state) = self.settings_state_mut() {
+            state.tab = tab;
+            cx.notify();
+        }
+        if tab == SettingsTab::Errors {
+            self.load_errors(cx);
         }
     }
 

@@ -40,6 +40,44 @@ pub struct UiState {
     pub confirm: Option<bool>,
     /// 左ペインの Targets のツリーで開いているフォルダ（R-091）。
     pub targets_expanded: HashSet<PathBuf>,
+    /// バックアップの設定（R-114。設定画面の「バックアップ」で変える）。
+    pub backups: Vec<BackupJob>,
+}
+
+/// 1つのバックアップの設定（R-114）。元のフォルダを、名前に bu タグの付いた先のフォルダへ一方向に写す。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackupJob {
+    pub source: PathBuf,
+    pub dest: PathBuf,
+    /// 何時間ごとに行うか。
+    pub interval_hours: u32,
+    /// 定期的に行うか（オフでも「今すぐ」はできる）。
+    pub enabled: bool,
+    /// 最後に行った時刻（UNIX 時刻の秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<u64>,
+    /// 最後の結果の説明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_result: Option<String>,
+}
+
+/// 選べるバックアップの間隔（時間）と表示名。
+pub const BACKUP_INTERVALS: &[(u32, &str)] = &[
+    (1, "1時間ごと"),
+    (6, "6時間ごと"),
+    (12, "12時間ごと"),
+    (24, "毎日"),
+    (168, "毎週"),
+];
+
+impl BackupJob {
+    /// `now`（UNIX 時刻の秒）の時点で行う時期か。
+    pub fn is_due(&self, now: u64) -> bool {
+        self.enabled
+            && self
+                .last_run
+                .is_none_or(|t| now >= t + u64::from(self.interval_hours) * 3600)
+    }
 }
 
 /// 登録した検索エンジンと、そのうち既定のもの（R-069。設定画面で変える）。
@@ -186,6 +224,7 @@ impl Default for UiState {
             search: SearchEngines::default(),
             confirm: None,
             targets_expanded: HashSet::new(),
+            backups: Vec::new(),
         }
     }
 }

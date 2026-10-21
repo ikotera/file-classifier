@@ -172,11 +172,6 @@ impl Workspace {
         self.cached_icon(key, px, path.to_owned(), cx)
     }
 
-    /// タグの仮想フォルダのアイコン（Finder のスマートフォルダ。R-039）。
-    pub(crate) fn smart_folder_icon(&self, cx: &Context<Self>) -> Option<ImageSource> {
-        self.cached_icon("smart-folder".to_owned(), SMALL_ICON_PX, PathBuf::new(), cx)
-    }
-
     fn cached_icon(
         &self,
         key: String,

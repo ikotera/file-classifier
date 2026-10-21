@@ -55,7 +55,16 @@ impl fmt::Display for TagNameError {
 
 impl std::error::Error for TagNameError {}
 
+/// バックアップ先を示す特別なタグ（R-114）。`/Volumes/8TB/Documents{bu}` のようにフォルダに付け、
+/// 一般のタグと違い、自動タグ・フォルダ名のエイリアスの対象にしない。
+pub const BACKUP_TAG: &str = "bu";
+
 impl TagName {
+    /// バックアップ先を示す特別なタグ（[`BACKUP_TAG`]）か。
+    pub fn is_backup(&self) -> bool {
+        self.0 == BACKUP_TAG
+    }
+
     /// 規則を検証してタグ名を作る。
     pub fn new(s: &str) -> Result<Self, TagNameError> {
         let bytes = s.as_bytes();

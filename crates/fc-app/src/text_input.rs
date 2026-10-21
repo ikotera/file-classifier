@@ -33,7 +33,9 @@ actions!(
         Submit,
         Cancel,
         Up,
-        Down
+        Down,
+        NextField,
+        PrevField
     ]
 );
 
@@ -58,6 +60,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", End, ctx),
         KeyBinding::new("enter", Submit, ctx),
         KeyBinding::new("escape", Cancel, ctx),
+        // Tab・⇧Tab で次・前の入力欄へ（R-108）
+        KeyBinding::new("tab", NextField, ctx),
+        KeyBinding::new("shift-tab", PrevField, ctx),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, ctx),
         // ↑↓は行のように扱う欄だけで受ける（検索欄などでは一覧の移動に使う。R-097）
         KeyBinding::new("up", Up, Some(VERTICAL_CONTEXT)),
@@ -103,7 +108,8 @@ impl EventEmitter<TextInputEvent> for TextInput {}
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            // Tab で移る先に入れる（R-108）
+            focus_handle: cx.focus_handle().tab_stop(true),
             content: "".into(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
@@ -143,6 +149,20 @@ impl TextInput {
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(TextInputEvent::Cancel);
+    }
+
+    /// Tab: 画面の中の次の入力欄へ移る（描いた順。R-108）。
+    fn next_field(&mut self, _: &NextField, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_next();
+    }
+
+    fn prev_field(&mut self, _: &PrevField, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_prev();
+    }
+
+    /// Tab で移る先に入れるか（ツールバーの検索欄のように、ダイアログの欄から移ってほしくない欄は外す）。
+    pub fn set_tab_stop(&mut self, tab_stop: bool) {
+        self.focus_handle = self.focus_handle.clone().tab_stop(tab_stop);
     }
 
     /// 今のカーソルの位置（先頭からの文字数）。
@@ -760,6 +780,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::next_field))
+            .on_action(cx.listener(Self::prev_field))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

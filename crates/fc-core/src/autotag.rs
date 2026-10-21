@@ -21,11 +21,15 @@ use crate::tag::TagName;
 
 /// フォルダの自動タグ（フォルダ名に付いている全てのタグ）。タグが無ければ空（自動タグのフォルダではない）。
 pub fn auto_tags_of(dir: &Path) -> Vec<TagName> {
-    dir.file_name()
+    let mut tags = dir
+        .file_name()
         .and_then(|n| n.to_str())
         .and_then(|name| TaggedName::parse(name, true))
         .map(|parsed| parsed.tags)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // バックアップ先の印（bu）は中身に継承しない（R-114）
+    tags.retain(|t| !t.is_backup());
+    tags
 }
 
 pub fn is_enabled(dir: &Path) -> bool {
@@ -79,6 +83,7 @@ impl FolderAliases {
                 .is_some_and(|p| p.tags.contains(tag))
         };
         if let [tag] = parsed.tags.as_slice()
+            && !tag.is_backup()
             && !parsed.base.trim().is_empty()
             && !inherited(tag)
         {
@@ -239,6 +244,16 @@ mod tests {
             vec![t("tx")]
         );
         assert!(tags_for_contents_of(Path::new("/x/plain")).is_empty());
+    }
+
+    #[test]
+    fn backup_tag_is_not_inherited() {
+        // バックアップ先の印（bu）は自動タグにしない（R-114）
+        assert!(auto_tags_of(Path::new("/Volumes/8TB/Documents{bu}")).is_empty());
+        assert_eq!(auto_tags_of(Path::new("/x/仕事{wk_bu}")), [t("wk")]);
+        let mut aliases = FolderAliases::default();
+        aliases.add_folder(Path::new("/Volumes/8TB/Documents{bu}"));
+        assert!(aliases.label(&t("bu")).is_none());
     }
 
     #[test]

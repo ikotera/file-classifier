@@ -7,6 +7,7 @@
 //! | `config.toml` | 設定（[`Config`]） |
 //! | `vocabulary.toml` | 語彙（[`crate::vocab::Vocabulary`]） |
 //! | `journal.jsonl` | リネーム記録（[`crate::journal::Journal`]） |
+//! | `errors.jsonl` | エラーの記録（[`crate::errlog::ErrorLog`]。アプリが書き足す） |
 //! | `sidebar.toml` | 左ペインの登録とショートカット（[`crate::registry::Registry`]。アプリが書き換える） |
 
 use std::fmt;
@@ -109,6 +110,11 @@ impl DataDir {
 
     pub fn journal_file(&self) -> PathBuf {
         self.0.join("journal.jsonl")
+    }
+
+    /// エラーの記録（R-112。アプリが書き足す）。
+    pub fn error_log_file(&self) -> PathBuf {
+        self.0.join("errors.jsonl")
     }
 
     pub fn load_config(&self) -> Result<Config, LoadError> {

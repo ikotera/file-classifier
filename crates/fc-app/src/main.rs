@@ -3,6 +3,7 @@
 //! 起動: `file-classifier [フォルダ]`（省略時はホーム）。`FC_MEASURE=1` で初回描画までの時間を表示する。
 
 mod assets;
+mod backup_view;
 mod chrome;
 mod context_menu;
 mod dialog;
@@ -15,6 +16,7 @@ mod rename_editor;
 mod search_engines;
 mod sidebar;
 mod tags_editor;
+mod tags_window;
 mod text_input;
 mod theme;
 mod tree;
@@ -79,6 +81,7 @@ fn main() {
                         MenuItem::action("file-classifier について", workspace::ShowVersion),
                         MenuItem::separator(),
                         MenuItem::action("設定…", workspace::OpenSettings),
+                        MenuItem::action("タグの管理…", workspace::OpenTags),
                         MenuItem::separator(),
                         MenuItem::action("終了", Quit),
                     ],

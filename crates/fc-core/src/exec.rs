@@ -33,9 +33,31 @@ impl Outcome {
     }
 }
 
+/// 各件の前に（何件目（0 から）, 全件数, その件）で呼ぶ知らせ先。
+pub type ReportFn<'a> = &'a (dyn Fn(usize, usize, &PlanItem) + Sync);
+
+/// 実行の進み具合の知らせ先と中止の旗（R-111）。
+#[derive(Clone, Copy, Default)]
+pub struct Progress<'a> {
+    /// 各件の前に（何件目（0 から）, 全件数, その件）で呼ぶ。
+    pub report: Option<ReportFn<'a>>,
+    /// 立ったら、残りの件を実行せずに止める（実行済みの件は記録に残り、取り消せる）。
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
 /// 計画の実行可能な件を実行する。`limit` は分割実行の上限。
 pub fn execute(plan: &Plan, journal: &Journal, limit: Option<usize>) -> io::Result<Outcome> {
-    run(plan, journal, limit, None, None)
+    run(plan, journal, limit, None, None, Progress::default())
+}
+
+/// [`execute`] と同じだが、進み具合を知らせ、途中で止められる（R-111）。
+pub fn execute_with(
+    plan: &Plan,
+    journal: &Journal,
+    limit: Option<usize>,
+    progress: Progress<'_>,
+) -> io::Result<Outcome> {
+    run(plan, journal, limit, None, None, progress)
 }
 
 fn run(
@@ -44,6 +66,7 @@ fn run(
     limit: Option<usize>,
     undo_of: Option<String>,
     retry_of: Option<String>,
+    progress: Progress<'_>,
 ) -> io::Result<Outcome> {
     let ready: Vec<&PlanItem> = plan.ready().collect();
     let take = limit.map_or(ready.len(), |l| l.min(ready.len()));
@@ -62,7 +85,17 @@ fn run(
         undo_of,
         retry_of,
     })?;
-    for item in ready.into_iter().take(take) {
+    for (i, item) in ready.into_iter().take(take).enumerate() {
+        if progress
+            .cancel
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            outcome.remaining += take - i;
+            break;
+        }
+        if let Some(report) = progress.report {
+            report(i, take, item);
+        }
         let result = rename(&item.from, &item.to);
         journal.append(&Record::Rename {
             op: id.clone(),
@@ -221,7 +254,14 @@ pub fn plan_undo(journal: &Journal, op_id: Option<&str>) -> Result<(Plan, String
 /// 取り消しを実行する。
 pub fn undo(journal: &Journal, op_id: Option<&str>) -> Result<(Plan, Outcome), SelectError> {
     let (plan, target) = plan_undo(journal, op_id)?;
-    let outcome = run(&plan, journal, None, Some(target), None)?;
+    let outcome = run(
+        &plan,
+        journal,
+        None,
+        Some(target),
+        None,
+        Progress::default(),
+    )?;
     Ok((plan, outcome))
 }
 
@@ -269,7 +309,14 @@ pub fn retry(
     limit: Option<usize>,
 ) -> Result<(Plan, Outcome), SelectError> {
     let (plan, target) = plan_retry(journal, op_id)?;
-    let outcome = run(&plan, journal, limit, None, Some(target))?;
+    let outcome = run(
+        &plan,
+        journal,
+        limit,
+        None,
+        Some(target),
+        Progress::default(),
+    )?;
     Ok((plan, outcome))
 }
 
@@ -393,6 +440,49 @@ mod tests {
             undo(&journal, None),
             Err(SelectError::NothingToDo)
         ));
+    }
+
+    #[test]
+    fn progress_reports_and_cancels() {
+        let dir = crate::test_util::tempdir();
+        let journal = Journal::new(dir.path().join("j.jsonl"));
+        let mut items = Vec::new();
+        for n in 0..3 {
+            let from = dir.path().join(format!("f{n}.txt"));
+            std::fs::write(&from, "").unwrap();
+            items.push(PlanItem {
+                to: dir.path().join(format!("g{n}.txt")),
+                from,
+                issues: Vec::new(),
+                skip: None,
+            });
+        }
+        let plan = Plan {
+            description: "test".into(),
+            items,
+            unchanged: 0,
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let report = |i: usize, n: usize, _: &PlanItem| {
+            seen.lock().unwrap().push((i, n));
+            if i == 1 {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let outcome = execute_with(
+            &plan,
+            &journal,
+            None,
+            Progress {
+                report: Some(&report),
+                cancel: Some(&cancel),
+            },
+        )
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![(0, 3), (1, 3)]);
+        assert_eq!(outcome.done.len(), 2);
+        assert_eq!(outcome.remaining, 1);
     }
 
     #[test]

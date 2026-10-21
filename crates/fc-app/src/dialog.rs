@@ -24,12 +24,6 @@ impl Workspace {
     ) -> Option<AnyElement> {
         let body = match self.dialog.as_ref()? {
             Dialog::Preview(plan) => self.render_preview(plan, theme, cx).into_any_element(),
-            Dialog::Tags(editor) => self
-                .render_tags_editor(editor, theme, cx)
-                .into_any_element(),
-            Dialog::AliasChoice(choice) => self
-                .render_alias_choice(choice, theme, cx)
-                .into_any_element(),
             Dialog::Settings(state) => self.render_settings(state, theme, cx).into_any_element(),
             Dialog::NewTag(form) => self.render_new_tag(form, theme, cx).into_any_element(),
         };
@@ -51,12 +45,7 @@ impl Workspace {
                             this.confirm_dialog(window, cx)
                         }))
                         .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                            // エイリアスの問い合わせの Esc は「紐付けない」（残りのフォルダは続けて尋ねる）
-                            if matches!(this.dialog, Some(Dialog::AliasChoice(_))) {
-                                this.choose_alias(None, window, cx)
-                            } else {
-                                this.close_dialog(window, cx)
-                            }
+                            this.close_dialog(window, cx)
                         }))
                         .w(px(680.0))
                         .max_h(gpui::relative(0.8))
@@ -209,7 +198,103 @@ impl Workspace {
                     ),
             );
         }
-        // 項目が多いので、画面に収まらないときは中を巻き取る（「閉じる」は巻き取らずに常に出す）
+        use crate::search_engines::SettingsTab;
+        // 外見・操作・バックアップ・エラーのタブに分ける（R-113）
+        let mut tabs = div().flex().gap_1().flex_shrink_0();
+        for (k, tab) in SettingsTab::ALL.into_iter().enumerate() {
+            let selected = state.tab == tab;
+            tabs = tabs.child(
+                div()
+                    .id(("settings-tab", k))
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.bg(theme.selection).text_color(theme.selection_fg)
+                    })
+                    .when(!selected, |d| d.hover(|s| s.bg(theme.hover)))
+                    .child(tab.label())
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_settings_tab(tab, cx))),
+            );
+        }
+        let content = match state.tab {
+            SettingsTab::Appearance => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(div().text_sm().text_color(theme.fg_muted).child("フォント"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .child("文字の大きさ")
+                        .child(small_button("font-smaller", "−").on_click(cx.listener(
+                            move |this, _, window, cx| this.set_font_size(size - 1.0, window, cx),
+                        )))
+                        .child(
+                            div()
+                                .w(px(36.0))
+                                .flex()
+                                .justify_center()
+                                .child(format!("{size:.0}")),
+                        )
+                        .child(small_button("font-larger", "＋").on_click(cx.listener(
+                            move |this, _, window, cx| this.set_font_size(size + 1.0, window, cx),
+                        )))
+                        .child(small_button("font-reset", "↺").on_click(
+                            cx.listener(|this, _, window, cx| this.set_font_size(16.0, window, cx)),
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.fg_muted)
+                                .child("（11〜24、標準 16）"),
+                        ),
+                )
+                .child(div().text_sm().child("ファミリー"))
+                .child(list)
+                .child(div().text_sm().text_color(theme.fg_muted).child("一覧"))
+                .child(
+                    checkbox("bold-folders", "フォルダ名を太字にする", a.bold_folders, theme)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_bold_folders(cx))),
+                )
+                .child(
+                    checkbox(
+                        "folders-first",
+                        "フォルダをファイルより上に並べる",
+                        a.folders_first,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_folders_first(cx))),
+                )
+                .into_any_element(),
+            SettingsTab::Operation => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    checkbox(
+                        "confirm",
+                        "移動・タグの編集などの前に確認画面を出す（スキップや警告があるときは常に出す）",
+                        self.confirm_enabled(),
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_confirm(cx))),
+                )
+                .child(self.render_search_engines(state, theme, cx))
+                .into_any_element(),
+            SettingsTab::Backup => self
+                .render_backup_settings(&state.backup, theme, cx)
+                .into_any_element(),
+            SettingsTab::Errors => self
+                .render_error_log(&state.errors, theme, cx)
+                .into_any_element(),
+        };
+        // 画面に収まらないときは中を巻き取る（「閉じる」は巻き取らずに常に出す）
         let body = div()
             .id("settings-body")
             .flex()
@@ -218,69 +303,22 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .child(div().text_base().child("設定"))
-            .child(div().text_sm().text_color(theme.fg_muted).child("フォント"))
+            .child(content);
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .child("文字の大きさ")
-                    .child(small_button("font-smaller", "−").on_click(cx.listener(
-                        move |this, _, window, cx| this.set_font_size(size - 1.0, window, cx),
-                    )))
-                    .child(
-                        div()
-                            .w(px(36.0))
-                            .flex()
-                            .justify_center()
-                            .child(format!("{size:.0}")),
-                    )
-                    .child(small_button("font-larger", "＋").on_click(cx.listener(
-                        move |this, _, window, cx| this.set_font_size(size + 1.0, window, cx),
-                    )))
-                    .child(small_button("font-reset", "↺").on_click(
-                        cx.listener(|this, _, window, cx| this.set_font_size(16.0, window, cx)),
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.fg_muted)
-                            .child("（11〜24、標準 16）"),
-                    ),
+                    .gap_3()
+                    .child(div().text_base().child("設定"))
+                    .child(tabs),
             )
-            .child(
-                checkbox(
-                    "bold-folders",
-                    "フォルダ名を太字にする",
-                    a.bold_folders,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_bold_folders(cx))),
-            )
-            .child(
-                checkbox(
-                    "folders-first",
-                    "フォルダをファイルより上に並べる",
-                    a.folders_first,
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_folders_first(cx))),
-            )
-            .child(div().text_sm().text_color(theme.fg_muted).child("操作"))
-            .child(
-                checkbox(
-                    "confirm",
-                    "移動・タグの編集などの前に確認画面を出す（スキップや警告があるときは常に出す）",
-                    self.confirm_enabled(),
-                    theme,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_confirm(cx))),
-            )
-            .child(div().text_sm().child("ファミリー"))
-            .child(list)
-            .child(self.render_search_engines(state, theme, cx));
+            .child(body);
         div()
             .flex()
             .flex_col()
@@ -305,18 +343,13 @@ impl Workspace {
             )
     }
 
-    /// Enter（入力欄の外）: 確認画面なら実行、タグの管理なら保存、エイリアスの問い合わせでは何もしない。
+    /// Enter（入力欄の外）: 確認画面なら実行、新規タグなら追加。
     pub(crate) fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.dialog.take() {
             Some(Dialog::Preview(plan)) => {
                 self.close_dialog(window, cx);
                 self.execute(plan, window, cx);
             }
-            Some(Dialog::Tags(editor)) => {
-                self.dialog = Some(Dialog::Tags(editor));
-                self.save_tags(window, cx);
-            }
-            Some(Dialog::AliasChoice(choice)) => self.dialog = Some(Dialog::AliasChoice(choice)),
             Some(Dialog::NewTag(form)) => {
                 self.dialog = Some(Dialog::NewTag(form));
                 self.submit_new_tag(window, cx);
@@ -426,9 +459,9 @@ pub(crate) fn dialog_buttons(
 }
 
 /// 設定画面のチェックボックス。
-fn checkbox(
-    id: &'static str,
-    label: &'static str,
+pub(crate) fn checkbox(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
     on: bool,
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
@@ -452,5 +485,5 @@ fn checkbox(
                 .text_xs()
                 .child(if on { "✓" } else { "" }),
         )
-        .child(label)
+        .child(label.into())
 }

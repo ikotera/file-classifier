@@ -69,6 +69,7 @@ actions!(
         ToggleHidden,
         RebuildIndex,
         OpenSettings,
+        OpenTags,
         ShowVersion
     ]
 );
@@ -125,6 +126,8 @@ builtin_keys! {
     // 隠しファイルの表示の切り替え（ツールバーの目のボタン。R-093）
     "cmd-g" => ToggleHidden,
     "cmd-," => OpenSettings,
+    // タグとエイリアスの管理のウィンドウ（R-110）
+    "cmd-shift-t" => OpenTags,
     "cmd-t" => TogglePreview,
     // 圧縮・解凍などの実行中の処理を止める（Esc でも止まる。R-065）
     "cmd-." => CancelJob,
@@ -156,10 +159,6 @@ const INDENT: f32 = 16.0;
 pub(crate) enum Dialog {
     /// 実行前の確認（§6.2 プレビュー）。
     Preview(Plan),
-    /// タグとエイリアスの管理（R-089）。
-    Tags(Box<crate::tags_editor::TagsEditor>),
-    /// エイリアスを紐付けるタグの問い合わせ（R-090）。
-    AliasChoice(Box<crate::tags_editor::AliasChoice>),
     /// 右クリックの「タグを追加 ▸ 新規タグ…」の入力（R-102）。
     NewTag(Box<crate::tags_editor::NewTagForm>),
     /// 設定画面（R-026・R-069）。
@@ -198,6 +197,8 @@ pub struct Workspace {
     pub(crate) target_loading: HashSet<PathBuf>,
     /// 開いている名前の変更ウィンドウ（R-084）。
     pub(crate) rename_window: Option<gpui::WindowHandle<crate::rename_editor::RenameEditor>>,
+    /// 開いているタグの管理のウィンドウ（R-110）。
+    pub(crate) tags_window: Option<gpui::WindowHandle<crate::tags_window::TagsWindow>>,
     /// 進み具合を出す時間の掛かる処理（圧縮・解凍など。R-065）。
     pub(crate) job: Option<Job>,
     /// 実行後に、タグが変わった自動タグのフォルダの中のファイルへの付与を提案するか。
@@ -242,6 +243,12 @@ pub struct Workspace {
     pub(crate) icons: crate::file_icons::IconCache,
     /// 次の描画で GPUI のキャッシュから外す画像（サムネイル・プレビュー）。
     pub(crate) released_images: Vec<PathBuf>,
+    /// エラーの記録（R-112。設定画面の「エラー」で見る）。
+    pub(crate) errlog: fc_core::errlog::ErrorLog,
+    /// 実行中の操作の名前（失敗をエラーの記録に残すときに使う。R-112）。
+    pub(crate) op_label: Option<String>,
+    /// 実行中のバックアップ（R-114）。
+    pub(crate) backup: Option<crate::backup_view::BackupRun>,
 }
 
 /// 右ペインに表示している場所（R-034。タグの一覧は仮想フォルダとして履歴に入る）。
@@ -321,6 +328,8 @@ impl Workspace {
         let theme = Theme::for_appearance(window.appearance());
         let search_input = cx.new(|cx| {
             let mut input = TextInput::new("検索（#タグ で絞り込み）", cx);
+            // ダイアログの欄の Tab で、後ろの検索欄へ移らないようにする（R-108）
+            input.set_tab_stop(false);
             input.colors = (
                 theme.fg,
                 theme.fg_muted,
@@ -357,6 +366,9 @@ impl Workspace {
             config: Arc::new(config),
             vocab: Arc::new(vocab),
             journal: Journal::new(data.journal_file()),
+            errlog: fc_core::errlog::ErrorLog::new(data.error_log_file()),
+            op_label: None,
+            backup: None,
             data,
             registry,
             current: start.clone(),
@@ -369,6 +381,7 @@ impl Workspace {
             folder_selected: false,
             select_after_reload: None,
             rename_window: None,
+            tags_window: None,
             clip: None,
             target_dirs: Default::default(),
             target_loading: HashSet::new(),
@@ -400,6 +413,7 @@ impl Workspace {
         window.set_rem_size(px(this.ui.appearance.font_size));
         this.load(start, cx);
         this.start_index(cx);
+        this.start_backup_scheduler(cx);
         this
     }
 
@@ -409,8 +423,24 @@ impl Workspace {
         is_error: bool,
         cx: &mut Context<Self>,
     ) {
-        self.message = Some((text.into(), is_error));
+        let text = text.into();
+        // エラーは記録にも残す（R-112）
+        if is_error {
+            self.log_errors(vec![fc_core::errlog::LogEntry::new(
+                "メッセージ",
+                None,
+                &text,
+            )]);
+        }
+        self.message = Some((text, is_error));
         cx.notify();
+    }
+
+    /// エラーの記録に足す（R-112）。書けなくても操作は止めない。
+    pub(crate) fn log_errors(&self, entries: Vec<fc_core::errlog::LogEntry>) {
+        if let Err(e) = self.errlog.append(&entries) {
+            eprintln!("エラーの記録に書けません: {e}");
+        }
     }
 
     // ---- 読み込みと移動 ----
@@ -923,7 +953,7 @@ impl Workspace {
             return;
         }
         self.busy = true;
-        self.set_message("確認中…", false, cx);
+        self.set_message(format!("確認中… {}", request.describe()), false, cx);
         // 名前変更は入力画面で確認済みなので、問題が無ければ確認画面を重ねない
         let confirmed = matches!(request, Request::Rename { .. } | Request::RenameMany { .. });
         // 継承でサブフォルダが自動タグのフォルダになっても、その中のファイルへの付与は提案しない（R-043）
@@ -970,17 +1000,52 @@ impl Workspace {
             return;
         }
         self.busy = true;
-        self.set_message(format!("実行中…（{} 件）", plan.ready_count()), false, cx);
+        // 何件目のどの項目かと経過時間をステータスバーに出し、途中で止められるようにする（R-111）
+        self.op_label = Some(plan.description.clone());
+        let job = Job::new(plan_label(&plan.description), plan.ready_count());
+        let (permille, cancel, detail) =
+            (job.permille.clone(), job.cancel.clone(), job.detail.clone());
+        let started = job.started;
+        self.start_job(job, window, cx);
         let journal = self.journal.clone();
         let limit = self.config.batch_size;
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { exec::execute(&plan, &journal, limit) })
+                .spawn(async move {
+                    let report = |i: usize, n: usize, item: &fc_core::plan::PlanItem| {
+                        permille.store((i * 1000 / n.max(1)) as u32, Ordering::Relaxed);
+                        let name = item
+                            .from
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if let Ok(mut d) = detail.lock() {
+                            *d = format!("{}/{n} {name}", i + 1);
+                        }
+                    };
+                    exec::execute_with(
+                        &plan,
+                        &journal,
+                        limit,
+                        exec::Progress {
+                            report: Some(&report),
+                            cancel: Some(&cancel),
+                        },
+                    )
+                })
                 .await;
             this.update_in(cx, |this, window, cx| {
+                this.job = None;
                 let chain = this.chain_after;
-                this.finish(result, "", chain, window, cx)
+                let secs = started.elapsed().as_secs_f32();
+                this.finish(result, "", chain, window, cx);
+                // かかった時間を添える（R-111）
+                if let Some((text, _)) = &mut this.message
+                    && secs >= 0.5
+                {
+                    text.push_str(&format!("（{secs:.1} 秒）"));
+                }
             })
             .ok();
         })
@@ -1031,6 +1096,29 @@ impl Workspace {
             Ok(o) => o,
             Err(e) => return self.set_message(format!("記録に失敗しました: {e}"), true, cx),
         };
+        // 失敗した件を、元のパス・移動先・理由ごとに記録する（R-112）
+        let op = self
+            .op_label
+            .take()
+            .unwrap_or_else(|| prefix.trim_end_matches([':', ' ', '。']).to_owned());
+        let op = if op.is_empty() {
+            "操作".to_owned()
+        } else {
+            op
+        };
+        self.log_errors(
+            outcome
+                .failed
+                .iter()
+                .map(|(item, e)| {
+                    fc_core::errlog::LogEntry::new(
+                        &op,
+                        Some(&item.from),
+                        format!("{e}（移動先: {}）", item.to.display()),
+                    )
+                })
+                .collect(),
+        );
         let renames = outcome.renames();
         self.index_renames(&renames, cx);
         if self.registry.apply_renames(&renames) {
@@ -1306,20 +1394,31 @@ impl Workspace {
 
     /// ショートカットを割り当てる。組み込みのキーや、他の項目と重なるキーは拒否する。
     fn assign_key(&mut self, slot: KeySlot, key: Option<String>, cx: &mut Context<Self>) {
+        match self.try_assign_key(slot, key, cx) {
+            Ok(text) => self.set_message(text, false, cx),
+            Err(text) => self.set_message(text, true, cx),
+        }
+    }
+
+    /// [`Self::assign_key`] の本体。結果の説明を返す（タグの管理のウィンドウからも使う。R-110）。
+    pub(crate) fn try_assign_key(
+        &mut self,
+        slot: KeySlot,
+        key: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
         if let Some(k) = &key {
             if BUILTIN_KEYS.iter().any(|b| shortcut_eq(b, k)) {
-                return self.set_message(
-                    format!("{} は組み込みの操作に使われています", shortcut_label(k)),
-                    true,
-                    cx,
-                );
+                return Err(format!(
+                    "{} は組み込みの操作に使われています",
+                    shortcut_label(k)
+                ));
             }
             if let Some(owner) = self.key_owner(k, slot) {
-                return self.set_message(
-                    format!("{} は {owner} に割り当て済みです", shortcut_label(k)),
-                    true,
-                    cx,
-                );
+                return Err(format!(
+                    "{} は {owner} に割り当て済みです",
+                    shortcut_label(k)
+                ));
             }
         }
         let label = key
@@ -1331,10 +1430,13 @@ impl Workspace {
             KeySlot::TagAdd(i) => r.tags.get_mut(i).map(|t| &mut t.add_key),
             KeySlot::TagRemove(i) => r.tags.get_mut(i).map(|t| &mut t.remove_key),
         };
-        let Some(target) = target else { return };
+        let Some(target) = target else {
+            return Err("項目が見つかりません".into());
+        };
         *target = key;
         self.save_registry(cx);
-        self.set_message(format!("ショートカットを {label} にしました"), false, cx);
+        cx.notify();
+        Ok(format!("ショートカットを {label} にしました"))
     }
 
     /// `key` を使っている他の項目の説明。
@@ -2615,6 +2717,8 @@ impl Workspace {
             .when_some(self.job.as_ref(), |d, job| {
                 d.child(self.render_job_controls(job, theme, cx))
             })
+            // 実行中のバックアップ（R-114）
+            .children(self.render_backup_status(theme, cx))
             .when_some(self.idx.status.clone(), |d, status| {
                 d.child(
                     div()
@@ -2717,6 +2821,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &RebuildIndex, _, cx| this.rebuild_index(cx)))
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &OpenTags, window, cx| this.open_tags_window(window, cx)),
             )
             .when_some(self.ui.appearance.font_family.clone(), |d, family| {
                 d.font_family(family)
@@ -2990,6 +3097,15 @@ fn format_time(time: Option<SystemTime>) -> String {
     )
 }
 
+/// 計画の説明（「タグ付与 [wk]（10 件）」など）から、件数の括弧を除いた処理の名前。
+fn plan_label(description: &str) -> String {
+    description
+        .split_once('（')
+        .map_or(description, |(head, _)| head)
+        .trim()
+        .to_owned()
+}
+
 /// 進み具合を出す時間の掛かる処理（R-065）。処理の側が `permille` を更新し、`cancel` を見る。
 pub(crate) struct Job {
     /// 「zip に圧縮」など。
@@ -2998,6 +3114,10 @@ pub(crate) struct Job {
     /// 進み具合（0〜1000）。
     pub permille: Arc<AtomicU32>,
     pub cancel: Arc<AtomicBool>,
+    /// 今の項目の説明（「3/10 名前」など。R-111）。空なら件数だけを出す。
+    pub detail: Arc<std::sync::Mutex<String>>,
+    /// 始めた時刻（経過時間を出す）。
+    pub started: std::time::Instant,
 }
 
 impl Job {
@@ -3007,6 +3127,8 @@ impl Job {
             count,
             permille: Arc::default(),
             cancel: Arc::default(),
+            detail: Arc::default(),
+            started: std::time::Instant::now(),
         }
     }
 
@@ -3018,12 +3140,27 @@ impl Job {
         if self.cancel.load(Ordering::Relaxed) {
             format!("{}をキャンセルしています…", self.label)
         } else {
-            format!(
-                "{}中… {}%（{} 件）",
-                self.label,
-                (self.fraction() * 100.0).floor() as u32,
-                self.count
-            )
+            let detail = self.detail.lock().map(|d| d.clone()).unwrap_or_default();
+            let secs = self.started.elapsed().as_secs();
+            let elapsed = if secs > 0 {
+                format!("・{secs} 秒")
+            } else {
+                String::new()
+            };
+            if detail.is_empty() {
+                format!(
+                    "{}中… {}%（{} 件{elapsed}）",
+                    self.label,
+                    (self.fraction() * 100.0).floor() as u32,
+                    self.count
+                )
+            } else {
+                format!(
+                    "{}中… {}%（{detail}{elapsed}）",
+                    self.label,
+                    (self.fraction() * 100.0).floor() as u32,
+                )
+            }
         }
     }
 }
@@ -3101,7 +3238,7 @@ impl Workspace {
                     .hover(|s| s.bg(theme.hover))
                     .child("キャンセル")
                     .tooltip(crate::chrome::Tooltip::text(
-                        "処理を止めて元に戻す",
+                        "処理を止める（圧縮・解凍などは元に戻す。名前の変更・移動は実行済みの分を ⌘Z で戻せる）",
                         Some("Esc・⌘."),
                     ))
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
