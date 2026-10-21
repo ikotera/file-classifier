@@ -823,7 +823,12 @@ impl Workspace {
 
     /// 新しいフォルダを作る（R-082）。フォルダを1つだけ選んでいればその中、それ以外（表示中のフォルダ自体を
     /// 選んでいる・ファイルを選んでいる・何も選んでいない）は表示中のフォルダの中に作り、作ったフォルダを選ぶ。
-    pub(crate) fn new_folder(&mut self, _: &NewFolder, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn new_folder(
+        &mut self,
+        _: &NewFolder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.dialog.is_some() || self.busy || self.search.is_some() {
             return;
         }
@@ -844,13 +849,11 @@ impl Workspace {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.set_message(
-            format!("「{name}」を作りました（Space で名前を変更）"),
-            false,
-            cx,
-        );
-        self.select_after_reload = Some(vec![made]);
+        self.set_message(format!("「{name}」を作りました"), false, cx);
+        self.select_after_reload = Some(vec![made.clone()]);
         self.reload(Vec::new(), cx);
+        // 名前の変更の画面を開いて、フォルダの名前を入れてもらう（R-099）
+        self.name_new_folder(made, window, cx);
     }
 
     pub(crate) fn add_tags(
@@ -1489,15 +1492,51 @@ impl Workspace {
         if self.view_mode == crate::icon_view::ViewMode::Icons {
             return self.move_cursor(1, false, cx);
         }
+        // フォルダを複数選んでいれば、全て開く（R-100）
+        let dirs = self.selected_dir_rows();
+        if dirs.len() > 1 {
+            return self.expand_rows(&dirs, cx);
+        }
         if let Some(c) = self.tree.cursor {
             self.expand_row(c, cx);
         }
+    }
+
+    /// 選んでいるフォルダの行（上から順）。
+    pub(crate) fn selected_dir_rows(&self) -> Vec<usize> {
+        (0..self.tree.len())
+            .filter(|&ix| self.tree.is_selected(ix) && self.tree.rows[ix].entry.is_dir())
+            .collect()
+    }
+
+    /// 複数の行をまとめて開く（R-100）。
+    pub(crate) fn expand_rows(&mut self, rows: &[usize], cx: &mut Context<Self>) {
+        // 開くと下に子の行が増えるので、下の行から開く
+        for &ix in rows.iter().rev() {
+            self.expand_row(ix, cx);
+        }
+    }
+
+    /// 複数の行をまとめて閉じる（R-100）。
+    pub(crate) fn collapse_rows(&mut self, rows: &[usize], cx: &mut Context<Self>) {
+        // 閉じると下の行が詰まるので、下の行から閉じる
+        for &ix in rows.iter().rev() {
+            if self.tree.rows.get(ix).is_some_and(|r| r.expanded) {
+                self.collapse_row(ix, cx);
+            }
+        }
+        self.update_preview(cx);
     }
 
     /// 閉じる。閉じた行なら親の行へ移る（Finder と同じ）。
     fn collapse(&mut self, _: &Collapse, _: &mut Window, cx: &mut Context<Self>) {
         if self.view_mode == crate::icon_view::ViewMode::Icons {
             return self.move_cursor(-1, false, cx);
+        }
+        // フォルダを複数選んでいれば、全て閉じる（R-100）
+        let dirs = self.selected_dir_rows();
+        if dirs.len() > 1 {
+            return self.collapse_rows(&dirs, cx);
         }
         let Some(c) = self.tree.cursor.filter(|&c| c < self.tree.len()) else {
             return;

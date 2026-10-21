@@ -53,6 +53,9 @@ pub(crate) struct RenameEditor {
     engine_url: String,
     /// 画面の下に出す注意（書き換えられない理由など）。
     message: Option<String>,
+    /// 新しく作ったフォルダの名前を付けているか（R-099）。元の名前の欄は空で始まり、空のまま閉じたときは
+    /// 「名称未設定フォルダ」のまま残す。
+    new_folder: bool,
 }
 
 struct Target {
@@ -129,6 +132,31 @@ impl Workspace {
                 suffix: entry.name[parsed.base.len()..].to_owned(),
             });
         }
+        self.open_rename_window(targets, current, false, window, cx);
+    }
+
+    /// 新しく作ったフォルダの名前を付ける画面を開く（R-099）。元の名前の欄は空で始まる。
+    pub(crate) fn name_new_folder(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = Target {
+            path,
+            suffix: String::new(),
+        };
+        self.open_rename_window(vec![target], vec![String::new()], true, window, cx);
+    }
+
+    fn open_rename_window(
+        &mut self,
+        targets: Vec<Target>,
+        current: Vec<String>,
+        new_folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(workspace) = window.window_handle().downcast::<Workspace>() else {
             return;
         };
@@ -143,7 +171,9 @@ impl Workspace {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some(if many {
+                    title: Some(if new_folder {
+                        "新規フォルダの名前".into()
+                    } else if many {
                         format!("名前の変更（{} 項目）", targets.len()).into()
                     } else {
                         "名前の変更".into()
@@ -171,11 +201,16 @@ impl Workspace {
                         engine: engine.name,
                         engine_url: engine.url,
                         message: None,
+                        new_folder,
                     };
                     editor.originals = (0..editor.current.len())
                         .map(|i| editor.new_original_input(i, window, cx))
                         .collect();
-                    editor.rebuild_blocks(true, window, cx);
+                    editor.rebuild_blocks(!new_folder, window, cx);
+                    // 新規フォルダは、元の名前の欄に名前を入れてもらう
+                    if new_folder && let Some(first) = editor.originals.first() {
+                        window.focus(&first.read(cx).focus_handle(cx));
+                    }
                     editor
                 })
             },
@@ -228,7 +263,9 @@ impl RenameEditor {
             .iter()
             .zip(results)
             .map(|(t, r)| {
-                if r.trim().is_empty() {
+                if r.trim().is_empty() && self.new_folder {
+                    None
+                } else if r.trim().is_empty() {
                     Some("名前が空になります")
                 } else if dup.contains(&key(t, r)) {
                     Some("同じ名前が重なります")
@@ -266,7 +303,12 @@ impl RenameEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextInput> {
-        let input = Self::input("", &self.current[i], window, cx);
+        let placeholder = if self.new_folder {
+            "名称未設定フォルダ（新しいフォルダの名前を入れてください）"
+        } else {
+            ""
+        };
+        let input = Self::input(placeholder, &self.current[i], window, cx);
         // 元の名前の欄は、テキストエディタの行のように↑↓←→で行き来する（R-097）
         input.update(cx, |input, _| input.vertical_nav = true);
         cx.subscribe_in(
@@ -363,6 +405,10 @@ impl RenameEditor {
             self.message =
                 Some("名前に問題があります（プレビューの赤字を確認してください）".into());
             return cx.notify();
+        }
+        // 新規フォルダで名前を入れなかったときは「名称未設定フォルダ」のまま残す（R-099）
+        if self.new_folder && results.iter().all(|r| r.trim().is_empty()) {
+            return window.remove_window();
         }
         let items: Vec<(PathBuf, String)> = self
             .targets
@@ -822,7 +868,18 @@ impl Render for RenameEditor {
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| this.search(&term, cx))),
                     )
-                    .child(div().truncate().child(format!("{r}{}", t.suffix)))
+                    .map(|d| {
+                        if r.trim().is_empty() && self.new_folder {
+                            d.child(
+                                div()
+                                    .truncate()
+                                    .text_color(theme.fg_muted)
+                                    .child("名称未設定フォルダ（名前を入れないときはこのまま）"),
+                            )
+                        } else {
+                            d.child(div().truncate().child(format!("{r}{}", t.suffix)))
+                        }
+                    })
                     .when_some(*problem, |d, p| {
                         d.child(
                             div()

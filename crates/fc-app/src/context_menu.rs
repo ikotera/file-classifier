@@ -39,6 +39,8 @@ enum SubKind {
     OpenWith,
     /// 「タグを除去」: 選択項目に付いているタグの一覧（R-053）。
     RemoveTag,
+    /// 「タグを追加」: 登録済みのタグの一覧（R-101）。
+    AddTag,
 }
 
 struct Submenu {
@@ -306,6 +308,9 @@ impl Workspace {
                 SubItems::Apps(apps)
             }
             SubKind::RemoveTag => SubItems::Tags(self.selection_tags()),
+            SubKind::AddTag => {
+                SubItems::Tags(self.registry.tags.iter().map(|t| t.name.clone()).collect())
+            }
         };
         if let Some(menu) = &mut self.context_menu {
             menu.submenu = Some(Submenu { kind, top, items });
@@ -407,7 +412,27 @@ impl Workspace {
             any,
             |this, w, cx| this.start_rename(&StartRename, w, cx),
         ));
+        // 選んでいるフォルダをまとめて開く・閉じる（一覧表示のとき。R-100）
+        let dir_rows = self.selected_dir_rows();
+        if !dir_rows.is_empty() && self.view_mode == crate::icon_view::ViewMode::List {
+            let (open, close) = (dir_rows.clone(), dir_rows);
+            v.push(MenuEntry::run("展開", "→", true, move |this, _, cx| {
+                this.expand_rows(&open, cx)
+            }));
+            v.push(MenuEntry::run(
+                "折りたたむ",
+                "←",
+                true,
+                move |this, _, cx| this.collapse_rows(&close, cx),
+            ));
+        }
         v.push(MenuEntry::Separator);
+        // 登録済みのタグを付ける（R-101）
+        v.push(MenuEntry::sub(
+            "タグを追加",
+            any && !self.registry.tags.is_empty(),
+            SubKind::AddTag,
+        ));
         let all = tags.clone();
         v.push(MenuEntry::run(
             "すべてのタグを除去",
@@ -617,6 +642,7 @@ impl Workspace {
                     }
                 }
                 SubItems::Tags(tags) => {
+                    let adding = sub.kind == SubKind::AddTag;
                     for (ix, tag) in tags.iter().enumerate() {
                         let t = tag.clone();
                         panel = panel.child(
@@ -624,7 +650,11 @@ impl Workspace {
                                 .child(div().flex_1().truncate().child(self.tag_display(tag)))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.close_context_menu(cx);
-                                    this.remove_tags(vec![t.clone()], window, cx);
+                                    if adding {
+                                        this.add_tags(vec![t.clone()], window, cx);
+                                    } else {
+                                        this.remove_tags(vec![t.clone()], window, cx);
+                                    }
                                 })),
                         );
                     }
