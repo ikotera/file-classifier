@@ -261,49 +261,44 @@ impl Workspace {
         }
     }
 
-    /// 選択項目とその中（フォルダは下の階層まで）から NFD の名前を探し、パスの一覧と、サーバーで
-    /// convmv により NFC に直すコマンドをクリップボードへ書き出す（R-103）。SMB の共有（/Volumes の下）では
-    /// マウント先を設定 `server_root` に置き換える。
-    fn copy_nfc_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let roots = self.selected_paths();
-        if roots.is_empty() {
-            return;
+    /// 選んでいるフォルダ（無ければ表示中のフォルダ）の中の名前を、サーバーで下の階層まで NFC に直す
+    /// convmv のコマンドをクリップボードへ書き出す（R-103・R-105）。/Volumes の下のパスは設定 `server_root` の
+    /// 下に置き換える（`/Volumes/resources/…` → `/srv/samba/SG16TB/resources/…`）。
+    fn copy_nfc_commands(&mut self, cx: &mut Context<Self>) {
+        let mut folders: Vec<PathBuf> = self
+            .selection_entries()
+            .iter()
+            .filter(|e| e.is_dir())
+            .map(|e| e.path.clone())
+            .collect();
+        if folders.is_empty() {
+            folders.push(self.current.clone());
         }
-        let server_root = self.config.server_root.clone();
-        let current = self.current.clone();
-        self.set_message("NFD の名前を探しています…", false, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let (found, local_root) = cx
-                .background_executor()
-                .spawn(async move {
-                    let root = fc_mac::trash::mount_root(&current);
-                    let root = root.starts_with("/Volumes").then_some(root);
-                    (fc_core::nfc::find_non_nfc(&roots), root)
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                if found.is_empty() {
-                    this.set_message("NFD の名前はありませんでした", false, cx);
-                    return;
-                }
-                let text =
-                    fc_core::nfc::convmv_script(&found, local_root.as_deref(), &server_root);
-                if fc_mac::copy_text_to_clipboard(&text) {
-                    this.set_message(
-                        format!(
-                            "NFD の名前 {} 件のパスと convmv のコマンドをコピーしました（サーバーで実行）",
-                            found.len()
-                        ),
-                        false,
-                        cx,
-                    );
-                } else {
-                    this.set_message("クリップボードにコピーできませんでした", true, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
+        let local_root = Path::new("/Volumes");
+        let local_root = folders
+            .iter()
+            .all(|f| f.starts_with(local_root))
+            .then_some(local_root);
+        let text = fc_core::nfc::convmv_commands(&folders, local_root, &self.config.server_root);
+        let what = match folders.as_slice() {
+            [one] => format!(
+                "「{}」",
+                one.file_name().map_or_else(
+                    || one.display().to_string(),
+                    |n| n.to_string_lossy().into_owned()
+                )
+            ),
+            many => format!("{} フォルダ", many.len()),
+        };
+        if fc_mac::copy_text_to_clipboard(&text) {
+            self.set_message(
+                format!("{what}を NFC に直す convmv のコマンドをコピーしました（サーバーで実行）"),
+                false,
+                cx,
+            );
+        } else {
+            self.set_message("クリップボードにコピーできませんでした", true, cx);
+        }
     }
 
     fn copy_text(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
@@ -547,8 +542,8 @@ impl Workspace {
         v.push(MenuEntry::run(
             "NFD の名前を直すコマンドをコピー",
             "",
-            any,
-            |this, w, cx| this.copy_nfc_commands(w, cx),
+            self.search.is_none(),
+            |this, _, cx| this.copy_nfc_commands(cx),
         ));
         let engine = self.search_engine_name();
         v.push(MenuEntry::run(
@@ -727,8 +722,7 @@ impl Workspace {
                 (SubItems::Tags(_), SubKind::AddTag) => ITEM_HEIGHT + SEPARATOR_HEIGHT,
                 _ => 0.0,
             };
-            let sub_h =
-                (count as f32 * ITEM_HEIGHT + extra + INSET * 2.0).min(SUBMENU_MAX_HEIGHT);
+            let sub_h = (count as f32 * ITEM_HEIGHT + extra + INSET * 2.0).min(SUBMENU_MAX_HEIGHT);
             // 右に入らなければ左に出す
             let sx = if x + MENU_WIDTH - 4.0 + SUBMENU_WIDTH > win_w - MARGIN {
                 x - SUBMENU_WIDTH + 4.0

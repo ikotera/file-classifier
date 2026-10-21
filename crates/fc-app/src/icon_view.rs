@@ -291,14 +291,25 @@ impl Workspace {
                                     } else {
                                         theme.fg
                                     })
-                                    // NFD の名前は ⚠（R-103）
-                                    .child(SharedString::from(
-                                        if fc_core::nfc::is_non_nfc(&entry.name) {
-                                            format!("⚠ {}", entry.display_name)
-                                        } else {
-                                            entry.display_name.clone()
-                                        },
-                                    )),
+                                    // NFD の名前は赤の ⚠（R-103・R-104）
+                                    .child(if fc_core::nfc::is_non_nfc(&entry.name) {
+                                        let mark = "⚠ ";
+                                        gpui::StyledText::new(format!(
+                                            "{mark}{}",
+                                            entry.display_name
+                                        ))
+                                        .with_highlights([(
+                                            0..mark.len(),
+                                            gpui::HighlightStyle {
+                                                color: Some(gpui::red()),
+                                                ..Default::default()
+                                            },
+                                        )])
+                                        .into_any_element()
+                                    } else {
+                                        SharedString::from(entry.display_name.clone())
+                                            .into_any_element()
+                                    }),
                             )
                             .on_click(cx.listener(move |this, event, window, cx| {
                                 this.on_row_click(ix, event, window, cx)
