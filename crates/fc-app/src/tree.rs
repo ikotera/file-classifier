@@ -382,6 +382,7 @@ mod tests {
             size: None,
             modified: None,
             auto_tag: false,
+            unreachable: false,
         }
     }
 

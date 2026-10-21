@@ -24,6 +24,8 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     /// フォルダの自動タグがオンか（§6.3）。ファイルは常に `false`。
     pub auto_tag: bool,
+    /// 一覧には出るが、名前で開けない（SMB の共有で、サーバーに NFD の名前で置かれた物。R-106）。
+    pub unreachable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,8 +56,22 @@ pub fn list_dir_with(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         if !show_hidden && item.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
-        let Ok(meta) = item.metadata() else { continue }; // DirEntry::metadata は lstat 相当
-        entries.push(make_entry(item.path(), &meta));
+        // DirEntry::metadata は名前での lstat 相当。SMB の共有では、サーバーに NFD の名前で置かれた物は
+        // 一覧に出ても名前で開けない（Mac は名前を NFC にして問い合わせるため。推測）。そうした物は
+        // 開けない印を付けて残す（R-106）。それ以外の読めない物は除く
+        match item.metadata() {
+            Ok(meta) => entries.push(make_entry(item.path(), Some(&meta))),
+            Err(_) if crate::nfc::is_non_nfc(&item.file_name().to_string_lossy()) => {
+                let is_dir = item.file_type().is_ok_and(|t| t.is_dir());
+                let mut entry = make_entry(item.path(), None);
+                if is_dir {
+                    entry.kind = EntryKind::Dir;
+                    entry.size = None;
+                }
+                entries.push(entry);
+            }
+            Err(_) => {}
+        }
     }
     entries.sort_by_cached_key(|e| (e.display_name.to_lowercase(), e.name.clone()));
     Ok(entries)
@@ -64,16 +80,15 @@ pub fn list_dir_with(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
 /// 1つのパスの情報（Spotlight の検索結果など、一覧以外から得たパスに使う）。読めなければ `None`。
 pub fn entry_for(path: &Path) -> Option<Entry> {
     let meta = path.symlink_metadata().ok()?;
-    Some(make_entry(path.to_owned(), &meta))
+    Some(make_entry(path.to_owned(), Some(&meta)))
 }
 
-fn make_entry(path: PathBuf, meta: &std::fs::Metadata) -> Entry {
-    let kind = if meta.is_dir() {
-        EntryKind::Dir
-    } else if meta.file_type().is_symlink() {
-        EntryKind::Symlink
-    } else {
-        EntryKind::File
+/// `meta` が `None` なら、名前で開けない物（[`Entry::unreachable`]）として作る（種類はファイル）。
+fn make_entry(path: PathBuf, meta: Option<&std::fs::Metadata>) -> Entry {
+    let kind = match meta {
+        Some(m) if m.is_dir() => EntryKind::Dir,
+        Some(m) if m.file_type().is_symlink() => EntryKind::Symlink,
+        _ => EntryKind::File,
     };
     let lossy = path
         .file_name()
@@ -88,14 +103,15 @@ fn make_entry(path: PathBuf, meta: &std::fs::Metadata) -> Entry {
         None => (lossy.clone(), Vec::new()),
     };
     Entry {
-        auto_tag: kind == EntryKind::Dir && crate::autotag::is_enabled(&path),
+        auto_tag: meta.is_some() && kind == EntryKind::Dir && crate::autotag::is_enabled(&path),
         path,
         name: lossy,
         display_name,
         tags,
         kind,
-        size: (kind != EntryKind::Dir).then_some(meta.len()),
-        modified: meta.modified().ok(),
+        size: meta.filter(|_| kind != EntryKind::Dir).map(|m| m.len()),
+        modified: meta.and_then(|m| m.modified().ok()),
+        unreachable: meta.is_none(),
     }
 }
 

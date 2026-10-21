@@ -291,8 +291,8 @@ impl Workspace {
                                     } else {
                                         theme.fg
                                     })
-                                    // NFD の名前は赤の ⚠（R-103・R-104）
-                                    .child(if fc_core::nfc::is_non_nfc(&entry.name) {
+                                    // 名前で開けない NFD の名前は赤の ⚠（R-103・R-104・R-106）
+                                    .child(if entry.unreachable {
                                         let mark = "⚠ ";
                                         gpui::StyledText::new(format!(
                                             "{mark}{}",

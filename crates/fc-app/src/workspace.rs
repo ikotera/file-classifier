@@ -2453,8 +2453,8 @@ impl Workspace {
                                 gpui::rems(1.0),
                                 self.auto_tag_badge(&entry, false),
                             )))
-                            // NFD の名前は赤の ⚠（SMB では開けないことがある。R-103・R-104）
-                            .when(fc_core::nfc::is_non_nfc(&entry.name), |d| {
+                            // 名前で開けない NFD の名前は赤の ⚠（R-103・R-104・R-106）
+                            .when(entry.unreachable, |d| {
                                 d.child(
                                     div()
                                         .flex_shrink_0()
