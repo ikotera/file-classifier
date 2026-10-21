@@ -31,6 +31,7 @@ impl Workspace {
                 .render_alias_choice(choice, theme, cx)
                 .into_any_element(),
             Dialog::Settings(state) => self.render_settings(state, theme, cx).into_any_element(),
+            Dialog::NewTag(form) => self.render_new_tag(form, theme, cx).into_any_element(),
         };
         Some(
             div()
@@ -316,6 +317,10 @@ impl Workspace {
                 self.save_tags(window, cx);
             }
             Some(Dialog::AliasChoice(choice)) => self.dialog = Some(Dialog::AliasChoice(choice)),
+            Some(Dialog::NewTag(form)) => {
+                self.dialog = Some(Dialog::NewTag(form));
+                self.submit_new_tag(window, cx);
+            }
             other => {
                 self.dialog = other;
                 self.close_dialog(window, cx);

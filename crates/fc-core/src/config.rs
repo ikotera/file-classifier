@@ -35,6 +35,9 @@ pub struct Config {
     /// ゴミ箱を持たない場所（ネットワークドライブなど）で、ゴミ箱の代わりに使うフォルダの名前（R-076）。
     /// そのボリュームのルートに置き、無ければ作る。
     pub network_trash: String,
+    /// SMB の共有のルートの、サーバー（Ubuntu など）での実パス（R-103）。NFD の名前を NFC に直す
+    /// convmv のコマンドで、マウント先（ボリュームのルート）をこのパスに置き換える。
+    pub server_root: String,
 }
 
 impl Default for Config {
@@ -46,6 +49,7 @@ impl Default for Config {
             windows_roots: Vec::new(),
             folder_sizes: true,
             network_trash: "ゴミ箱".to_owned(),
+            server_root: "/srv/samba/SG16TB".to_owned(),
         }
     }
 }

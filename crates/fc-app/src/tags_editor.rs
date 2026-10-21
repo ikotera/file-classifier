@@ -35,6 +35,13 @@ struct TagRow {
     alias: Entity<TextInput>,
 }
 
+/// 右クリックの「タグを追加 ▸ 新規タグ…」の入力（R-102）。
+pub(crate) struct NewTagForm {
+    tag: Entity<TextInput>,
+    alias: Entity<TextInput>,
+    error: Option<String>,
+}
+
 /// タグが複数のフォルダのエイリアスを、どのタグに紐付けるかの問い合わせ（R-090）。
 pub(crate) struct AliasChoice {
     /// エイリアスにする名前（フォルダ名）と、選べるタグ。
@@ -77,7 +84,13 @@ impl Workspace {
             &input,
             window,
             |this, _, event: &TextInputEvent, window, cx| match event {
-                TextInputEvent::Submit => this.save_tags(window, cx),
+                TextInputEvent::Submit => {
+                    if matches!(this.dialog, Some(Dialog::NewTag(_))) {
+                        this.submit_new_tag(window, cx)
+                    } else {
+                        this.save_tags(window, cx)
+                    }
+                }
                 TextInputEvent::Cancel => this.close_dialog(window, cx),
                 TextInputEvent::Changed | TextInputEvent::Vertical { .. } => {}
             },
@@ -359,6 +372,118 @@ impl Workspace {
                 &theme,
                 cx,
                 |this, window, cx| this.save_tags(window, cx),
+            ))
+    }
+
+    // ---- 右クリックの新規タグ（R-102） ----
+
+    /// 「タグを追加 ▸ 新規タグ…」: タグ名とエイリアスを尋ねる。
+    pub(crate) fn open_new_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() || self.selected_paths().is_empty() {
+            return;
+        }
+        let tag = self.tags_input("新しいタグ（例: wk）", "", window, cx);
+        let alias = self.tags_input("エイリアス（例: 仕事。空でもよい）", "", window, cx);
+        window.focus(&tag.read(cx).focus_handle(cx));
+        self.dialog = Some(Dialog::NewTag(Box::new(NewTagForm {
+            tag,
+            alias,
+            error: None,
+        })));
+        cx.notify();
+    }
+
+    /// 新規タグを登録し（登録済みならそのまま）、選択項目に付ける（確認画面・取り消しはほかのタグの付与と同じ）。
+    pub(crate) fn submit_new_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::NewTag(form)) = &self.dialog else {
+            return;
+        };
+        let tag_text = form.tag.read(cx).content().trim().to_owned();
+        let alias = form.alias.read(cx).content().trim().to_owned();
+        let set_error = |this: &mut Self, e: String, cx: &mut Context<Self>| {
+            if let Some(Dialog::NewTag(form)) = &mut this.dialog {
+                form.error = Some(e);
+                cx.notify();
+            }
+        };
+        if tag_text.is_empty() {
+            return set_error(self, "タグの名前を入れてください".into(), cx);
+        }
+        let name = match self.parse_tag_input(&tag_text) {
+            Ok(name) => name,
+            Err(e) => return set_error(self, e, cx),
+        };
+        if !self.registry.tags.iter().any(|t| t.name == name) {
+            let mut rows: Vec<(Option<TagName>, TagName, Option<String>)> = self
+                .registry
+                .tags
+                .iter()
+                .map(|t| (Some(t.name.clone()), t.name.clone(), t.alias.clone()))
+                .collect();
+            rows.push((None, name.clone(), Some(alias)));
+            let mut next = self.registry.clone();
+            if let Err(e) = next.replace_tags(&rows) {
+                return set_error(self, e, cx);
+            }
+            self.registry = next;
+            self.capturing = None;
+            self.save_registry(cx);
+        }
+        self.close_dialog(window, cx);
+        self.add_tags(vec![name], window, cx);
+    }
+
+    pub(crate) fn render_new_tag(
+        &self,
+        form: &NewTagForm,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = *theme;
+        let field = |input: &Entity<TextInput>, width: Option<f32>| {
+            div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.bg)
+                .text_sm()
+                .map(|d| match width {
+                    Some(w) => d.w(px(w)).flex_shrink_0(),
+                    None => d.flex_1().min_w_0(),
+                })
+                .child(input.clone())
+        };
+        let count = self.selected_paths().len();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_base().child(format!("新規タグを追加（{count} 項目）")))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(field(&form.tag, Some(140.0)))
+                    .child(field(&form.alias, None)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .when_some(form.error.clone(), |d, e| d.text_color(gpui::red()).child(e))
+                    .when(form.error.is_none(), |d| {
+                        d.text_color(theme.fg_muted).child(
+                            "タグを Tags に登録してから、選んだ項目に付けます。登録済みのタグやエイリアスを入れると、そのタグを付けます",
+                        )
+                    }),
+            )
+            .child(crate::dialog::dialog_buttons(
+                "追加（Enter）",
+                &theme,
+                cx,
+                |this, window, cx| this.submit_new_tag(window, cx),
             ))
     }
 

@@ -160,6 +160,8 @@ pub(crate) enum Dialog {
     Tags(Box<crate::tags_editor::TagsEditor>),
     /// エイリアスを紐付けるタグの問い合わせ（R-090）。
     AliasChoice(Box<crate::tags_editor::AliasChoice>),
+    /// 右クリックの「タグを追加 ▸ 新規タグ…」の入力（R-102）。
+    NewTag(Box<crate::tags_editor::NewTagForm>),
     /// 設定画面（R-026・R-069）。
     Settings(Box<crate::search_engines::SettingsState>),
 }
@@ -2451,6 +2453,16 @@ impl Workspace {
                                 gpui::rems(1.0),
                                 self.auto_tag_badge(&entry, false),
                             )))
+                            // NFD の名前は ⚠（SMB では開けないことがある。R-103）
+                            .when(fc_core::nfc::is_non_nfc(&entry.name), |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .mr_1()
+                                        .text_color(gpui::yellow())
+                                        .child("⚠"),
+                                )
+                            })
                             .child(
                                 div()
                                     .truncate()

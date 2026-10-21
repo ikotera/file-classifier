@@ -291,7 +291,14 @@ impl Workspace {
                                     } else {
                                         theme.fg
                                     })
-                                    .child(SharedString::from(entry.display_name.clone())),
+                                    // NFD の名前は ⚠（R-103）
+                                    .child(SharedString::from(
+                                        if fc_core::nfc::is_non_nfc(&entry.name) {
+                                            format!("⚠ {}", entry.display_name)
+                                        } else {
+                                            entry.display_name.clone()
+                                        },
+                                    )),
                             )
                             .on_click(cx.listener(move |this, event, window, cx| {
                                 this.on_row_click(ix, event, window, cx)

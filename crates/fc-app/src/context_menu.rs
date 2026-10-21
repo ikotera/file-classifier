@@ -39,7 +39,7 @@ enum SubKind {
     OpenWith,
     /// 「タグを除去」: 選択項目に付いているタグの一覧（R-053）。
     RemoveTag,
-    /// 「タグを追加」: 登録済みのタグの一覧（R-101）。
+    /// 「タグを追加」: 先頭に「新規タグ…」（R-102）、続けて登録済みのタグの一覧（R-101）。
     AddTag,
 }
 
@@ -261,6 +261,51 @@ impl Workspace {
         }
     }
 
+    /// 選択項目とその中（フォルダは下の階層まで）から NFD の名前を探し、パスの一覧と、サーバーで
+    /// convmv により NFC に直すコマンドをクリップボードへ書き出す（R-103）。SMB の共有（/Volumes の下）では
+    /// マウント先を設定 `server_root` に置き換える。
+    fn copy_nfc_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let roots = self.selected_paths();
+        if roots.is_empty() {
+            return;
+        }
+        let server_root = self.config.server_root.clone();
+        let current = self.current.clone();
+        self.set_message("NFD の名前を探しています…", false, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let (found, local_root) = cx
+                .background_executor()
+                .spawn(async move {
+                    let root = fc_mac::trash::mount_root(&current);
+                    let root = root.starts_with("/Volumes").then_some(root);
+                    (fc_core::nfc::find_non_nfc(&roots), root)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if found.is_empty() {
+                    this.set_message("NFD の名前はありませんでした", false, cx);
+                    return;
+                }
+                let text =
+                    fc_core::nfc::convmv_script(&found, local_root.as_deref(), &server_root);
+                if fc_mac::copy_text_to_clipboard(&text) {
+                    this.set_message(
+                        format!(
+                            "NFD の名前 {} 件のパスと convmv のコマンドをコピーしました（サーバーで実行）",
+                            found.len()
+                        ),
+                        false,
+                        cx,
+                    );
+                } else {
+                    this.set_message("クリップボードにコピーできませんでした", true, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn copy_text(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
         if fc_mac::copy_text_to_clipboard(&text) {
             self.set_message(format!("{what}をコピーしました"), false, cx);
@@ -428,11 +473,7 @@ impl Workspace {
         }
         v.push(MenuEntry::Separator);
         // 登録済みのタグを付ける（R-101）
-        v.push(MenuEntry::sub(
-            "タグを追加",
-            any && !self.registry.tags.is_empty(),
-            SubKind::AddTag,
-        ));
+        v.push(MenuEntry::sub("タグを追加", any, SubKind::AddTag));
         let all = tags.clone();
         v.push(MenuEntry::run(
             "すべてのタグを除去",
@@ -501,6 +542,13 @@ impl Workspace {
                 let text = finder_ext::paths_text(&this.selected_paths());
                 this.copy_text(text, "パス", cx);
             },
+        ));
+        // NFD の名前をサーバーで NFC に直すコマンド（R-103）
+        v.push(MenuEntry::run(
+            "NFD の名前を直すコマンドをコピー",
+            "",
+            any,
+            |this, w, cx| this.copy_nfc_commands(w, cx),
         ));
         let engine = self.search_engine_name();
         v.push(MenuEntry::run(
@@ -643,6 +691,19 @@ impl Workspace {
                 }
                 SubItems::Tags(tags) => {
                     let adding = sub.kind == SubKind::AddTag;
+                    if adding {
+                        panel = panel.child(
+                            menu_item("new-tag", &theme, true, false)
+                                .child(div().flex_1().truncate().child("新規タグ…"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_context_menu(cx);
+                                    this.open_new_tag(window, cx);
+                                })),
+                        );
+                        if !tags.is_empty() {
+                            panel = panel.child(separator(&theme));
+                        }
+                    }
                     for (ix, tag) in tags.iter().enumerate() {
                         let t = tag.clone();
                         panel = panel.child(
@@ -660,7 +721,14 @@ impl Workspace {
                     }
                 }
             }
-            let sub_h = (count as f32 * ITEM_HEIGHT + INSET * 2.0).min(SUBMENU_MAX_HEIGHT);
+            // 「タグを追加」は先頭の「新規タグ…」と区切り線の分だけ高い
+            let extra = match (&sub.items, sub.kind) {
+                (SubItems::Tags(tags), SubKind::AddTag) if tags.is_empty() => 0.0,
+                (SubItems::Tags(_), SubKind::AddTag) => ITEM_HEIGHT + SEPARATOR_HEIGHT,
+                _ => 0.0,
+            };
+            let sub_h =
+                (count as f32 * ITEM_HEIGHT + extra + INSET * 2.0).min(SUBMENU_MAX_HEIGHT);
             // 右に入らなければ左に出す
             let sx = if x + MENU_WIDTH - 4.0 + SUBMENU_WIDTH > win_w - MARGIN {
                 x - SUBMENU_WIDTH + 4.0
