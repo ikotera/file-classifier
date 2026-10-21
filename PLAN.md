@@ -925,10 +925,10 @@ S0 の結論（Q5）: GPUI 本体だけで約 57 MB かかり、これが下限�
 | 2026-10-19 | GPUI で一覧の空いている所のクリックを取るには、`uniform_list` 自体に `on_mouse_down` を付け、行の左ボタンの押下で伝播を止める。行のクリックの処理は止める処理より先に呼ばれるので壊れない | S24（R-081） | distill 済み → [[GPUIのドラッグ＆ドロップとイベント遮蔽]]（追記） |
 | 2026-10-19 | GPUI で別のウィンドウの view から元のウィンドウの view を操作するには、元のウィンドウの `WindowHandle<V>` を渡し、`cx.spawn` の中で `handle.update(cx, \|v, window, cx\| …)` を呼ぶ（自分のウィンドウを閉じてからでも動く） | S24（R-084） | distill 済み → [[GPUIの複数ウィンドウ]] |
 | 2026-10-19 | 利用者がその場にいるかは `ioreg -c IOHIDSystem` の HIDIdleTime で分かる（自分で送った操作でも 0 に戻るので、送る前に確かめ、送る間は前面のアプリが自分かを毎回確かめる） | S24 の確認 | distill 済み → [[macOS GUIアプリの自動操作テスト]]（追記） |
-| 2026-10-19 | macOS の Finder の「ロック」は `uchg`（`st_flags` の `UF_IMMUTABLE`）で、付いたファイルの名前の変更・移動は `Operation not permitted` で失敗する。ロックされたフォルダの中の項目も同じ。Rust では `std::os::macos::fs::MetadataExt::st_flags()` で事前に調べられる（テストは `chflags uchg`／`nouchg`） | S25（R-087） | 候補 |
-| 2026-10-21 | フォルダ名をタグの別名にする仕組みは、継承でタグが広がると子のフォルダの名前まで集めてしまう。親に同じタグがあるフォルダ（継承した物）は除くと、そのタグを名付けたフォルダだけが残る | S27（R-098） | 候補 |
-| 2026-10-21 | GPUI の自前の入力欄で↑↓を一部の欄だけで受けるには、その欄の `key_context` に追加の文脈名（`"TextInput VerticalTextInput"`）を足し、その文脈名で割り当てる。全ての欄に割り当てると、検索欄の↑↓で一覧が動かなくなる | S27（R-097） | 候補 |
-| 2026-10-21 | NSPasteboard のファイルは `pasteboardItems` の各項目の `stringForType("public.file-url")` で読める（`NSPasteboardTypeFileURL` を読むには unsafe が要るので値で指定する） | S27（R-095） | 候補 |
+| 2026-10-19 | macOS の Finder の「ロック」は `uchg`（`st_flags` の `UF_IMMUTABLE`）で、付いたファイルの名前の変更・移動は `Operation not permitted` で失敗する。ロックされたフォルダの中の項目も同じ。Rust では `std::os::macos::fs::MetadataExt::st_flags()` で事前に調べられる（テストは `chflags uchg`／`nouchg`） | S25（R-087） | distill 済み → [[macOSのファイルのロック]] |
+| 2026-10-21 | フォルダ名をタグの別名にする仕組みは、継承でタグが広がると子のフォルダの名前まで集めてしまう。親に同じタグがあるフォルダ（継承した物）は除くと、そのタグを名付けたフォルダだけが残る | S27（R-098） | distill 済み → [[フォルダ名によるタグの別名]] |
+| 2026-10-21 | GPUI の自前の入力欄で↑↓を一部の欄だけで受けるには、その欄の `key_context` に追加の文脈名（`"TextInput VerticalTextInput"`）を足し、その文脈名で割り当てる。全ての欄に割り当てると、検索欄の↑↓で一覧が動かなくなる | S27（R-097） | distill 済み → [[GPUIの初期フォーカス]]（追記） |
+| 2026-10-21 | NSPasteboard のファイルは `pasteboardItems` の各項目の `stringForType("public.file-url")` で読める（`NSPasteboardTypeFileURL` を読むには unsafe が要るので値で指定する） | S27（R-095） | distill 済み → [[ファイルのコピー・カット・ペースト]] |
 
 ---
 
