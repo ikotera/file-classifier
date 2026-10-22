@@ -117,7 +117,7 @@ impl Workspace {
     }
 
     /// 項目を `dest` の中へ複製する（バックグラウンド。進み具合を出し、止めると作った物を消す）。
-    fn duplicate(
+    pub(crate) fn duplicate(
         &mut self,
         paths: Vec<PathBuf>,
         dest: PathBuf,

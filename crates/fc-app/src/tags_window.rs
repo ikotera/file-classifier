@@ -1,23 +1,30 @@
 //! タグとエイリアスの管理のウィンドウ（R-089・R-090・R-110）。
 //!
-//! 左ペインの Tags の区分の代わりに、別のウィンドウ（メニューの「タグの管理…」・⌘⇧T）で管理する。
+//! 左ペインの Tags の区分の代わりに、別のウィンドウ（メニューの「タグの管理…」・⌘T・左ペインの下のタグのボタン）で管理する。
 //!
 //! - 各行: つまみ（ドラッグで並べ替え）、付与のショートカット（クリックして次に押したキーを割り当てる）、
 //!   タグ名、エイリアス、「一覧」（そのタグの項目をメインウィンドウに一覧）、「削除」（登録から外す）。
 //! - タグ名・エイリアスの変更は「保存」（入力欄で Enter）で反映する。並べ替え・ショートカット・削除・追加は
-//!   すぐ反映する。タグ名を変えても、ファイル名のタグは変わらない（登録だけが変わる）。
+//!   すぐ反映する。
 //! - 「選んだフォルダのタグを追加」: メインウィンドウで選んだフォルダ（無ければ表示中のフォルダ）のタグを
 //!   登録し、フォルダ名（タグを除いた部分）をエイリアスにする。タグが複数あれば、どのタグに紐付けるかを
 //!   このウィンドウで尋ねる。
+//! - タグ名・エイリアスの変更は、実際のファイル・フォルダの名前にも反映する（R-120）。タグ名を変えたら、
+//!   索引でそのタグの付いた項目を探してタグを置き換え、エイリアスを変えたら、そのタグを名付けたフォルダ
+//!   （タグが1つだけで、親から継承していない物）の名前を変える。どちらもメインウィンドウの確認画面を通し、
+//!   ⌘Z で戻せる。登録したエイリアスとフォルダ名が違うなどの矛盾は、行の下に ⚠ で知らせる。
+//! - 「タグ名順」「エイリアス順」で並べ替える（R-119）。
 //! - 登録の正本はメインウィンドウ（[`Workspace`]）の `registry`。変わったら行を作り直す。
 
 use std::path::PathBuf;
 
+use fc_core::plan::Request;
 use fc_core::tag::TagName;
 use gpui::{
     AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, WindowBounds, WindowOptions, div, prelude::FluentBuilder, px, size,
+    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::FluentBuilder, px,
+    size,
 };
 
 use crate::text_input::{TextInput, TextInputEvent};
@@ -26,6 +33,8 @@ use crate::workspace::{KeySlot, Workspace, shortcut_label};
 
 pub(crate) struct TagsWindow {
     workspace: WeakEntity<Workspace>,
+    /// メインウィンドウ（名前の変更を頼む。確認画面はそちらに出る）。
+    main: WindowHandle<Workspace>,
     focus: FocusHandle,
     rows: Vec<Row>,
     new_tag: Entity<TextInput>,
@@ -37,12 +46,28 @@ pub(crate) struct TagsWindow {
     message: Option<(String, bool)>,
     /// 行を作ったときの登録。変わったら作り直す。
     snapshot: Vec<TagData>,
+    /// 前に読んだときの登録（タグ名・エイリアス・キー）と索引の版。同じなら索引から警告を求め直さない。
+    seen: (Vec<RegistryKey>, u64),
 }
 
-/// 1つのタグの登録（タグ名・エイリアス・付与のキー）と、今の表示名（エイリアスが無いときのフォルダ名など）。
+/// 登録の変化を見るための、タグ名・エイリアス・付与のキー。
+type RegistryKey = (TagName, Option<String>, Option<String>);
+
+/// 1つのタグの登録と、今の表示名・矛盾の警告。
 /// メインウィンドウの更新中に開くことがあるので、ウィンドウを作る前・描画の前にまとめて読んでおく
 /// （更新中の Workspace を読むと GPUI が止まる）。
-type TagData = (TagName, Option<String>, Option<String>, Option<String>);
+#[derive(Clone, PartialEq)]
+struct TagData {
+    name: TagName,
+    alias: Option<String>,
+    key: Option<String>,
+    /// 今の表示名（エイリアスが無いときのフォルダ名など）。
+    shown: Option<String>,
+    /// 登録したエイリアスと、そのタグを名付けたフォルダの名前が違うなどの矛盾（R-120）。
+    warning: Option<String>,
+    /// フォルダの名前をエイリアスに合わせる名前の変更（パス, 新しい名前（タグと拡張子を除く））。
+    fix: Vec<(PathBuf, String)>,
+}
 
 struct Row {
     name: TagName,
@@ -50,6 +75,8 @@ struct Row {
     key: Option<String>,
     /// 今の表示名（エイリアスが無いとき）。
     shown: Option<String>,
+    warning: Option<String>,
+    fix: Vec<(PathBuf, String)>,
     tag_input: Entity<TextInput>,
     alias_input: Entity<TextInput>,
 }
@@ -80,7 +107,10 @@ impl Render for TagDrag {
 
 impl Workspace {
     /// タグの管理のウィンドウを開く（開いていれば前に出す。R-110）。
-    pub(crate) fn open_tags_window(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_tags_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(main) = window.window_handle().downcast::<Workspace>() else {
+            return;
+        };
         if let Some(handle) = self.tags_window
             && handle
                 .update(cx, |_, window, _| window.activate_window())
@@ -109,6 +139,8 @@ impl Workspace {
                     let new_alias = new_input("エイリアス（例: 仕事）", &folder, window, cx);
                     let mut this = TagsWindow {
                         workspace: workspace.clone(),
+                        main,
+                        seen: (Vec::new(), u64::MAX),
                         focus: cx.focus_handle(),
                         rows: Vec::new(),
                         new_tag,
@@ -180,7 +212,21 @@ impl TagsWindow {
         let Some(ws) = self.workspace.upgrade() else {
             return;
         };
-        let now = ws.read(cx).tag_rows_data();
+        let ws = ws.read(cx);
+        // メインウィンドウは進み具合の表示などで頻繁に描き直すので、登録と索引が変わったときだけ求め直す
+        let seen = (
+            ws.registry
+                .tags
+                .iter()
+                .map(|t| (t.name.clone(), t.alias.clone(), t.add_key.clone()))
+                .collect(),
+            ws.idx.revision,
+        );
+        if seen == self.seen {
+            return;
+        }
+        let now = ws.tag_rows_data();
+        self.seen = seen;
         self.apply(now, window, cx);
     }
 
@@ -189,22 +235,27 @@ impl TagsWindow {
             return;
         }
         let mut old = std::mem::take(&mut self.rows);
-        for (name, alias, key, shown) in &now {
+        for d in &now {
+            let (name, alias) = (&d.name, &d.alias);
             let reuse = old
                 .iter()
                 .position(|r| r.name == *name && r.alias == *alias)
                 .map(|i| old.remove(i));
             let row = match reuse {
                 Some(mut r) => {
-                    r.key = key.clone();
-                    r.shown = shown.clone();
+                    r.key = d.key.clone();
+                    r.shown = d.shown.clone();
+                    r.warning = d.warning.clone();
+                    r.fix = d.fix.clone();
                     r
                 }
                 None => Row {
                     name: name.clone(),
                     alias: alias.clone(),
-                    key: key.clone(),
-                    shown: shown.clone(),
+                    key: d.key.clone(),
+                    shown: d.shown.clone(),
+                    warning: d.warning.clone(),
+                    fix: d.fix.clone(),
                     tag_input: new_input("タグ名", name.as_str(), window, cx),
                     alias_input: new_input(
                         "エイリアス",
@@ -227,6 +278,7 @@ impl TagsWindow {
     }
 
     /// 入力欄の内容で登録を差し替える。`extra` は新しく足す行（タグ名・エイリアスの入力）。
+    /// タグ名・エイリアスを変えた行は、ファイル・フォルダの名前に反映する（R-120）。
     fn commit(&mut self, extra: Option<(String, String)>, cx: &mut Context<Self>) -> bool {
         let Some(ws) = self.workspace.upgrade() else {
             return false;
@@ -258,24 +310,132 @@ impl TagsWindow {
                 }
                 rows.push((before, name, Some(alias)));
             }
+            // 名前を変えたタグの付いた項目と、エイリアスを変えたタグを名付けたフォルダ（変える前に求める）
+            let pairs: Vec<(TagName, TagName)> = rows
+                .iter()
+                .filter_map(|(b, n, _)| b.clone().filter(|b| b != n).map(|b| (b, n.clone())))
+                .collect();
+            let mut targets: Vec<PathBuf> = pairs
+                .iter()
+                .flat_map(|(from, _)| ws.idx.index.exact(from))
+                .collect();
+            targets.sort();
+            targets.dedup();
+            let named = ws.named_folders();
+            let mut folder_renames = Vec::new();
+            for (before, _, alias) in &rows {
+                let (Some(b), Some(alias)) = (before, alias.as_deref().filter(|a| !a.is_empty()))
+                else {
+                    continue;
+                };
+                let old = ws.tag_alias(b);
+                if old.as_deref() == Some(alias) {
+                    continue;
+                }
+                for (path, base) in named.get(b).into_iter().flatten() {
+                    if old.as_deref() == Some(base.as_str()) {
+                        folder_renames.push((path.clone(), alias.to_owned()));
+                    }
+                }
+            }
             let mut next = ws.registry.clone();
             next.replace_tags(&rows)?;
             ws.registry = next;
             ws.capturing = None;
             ws.save_registry(cx);
             cx.notify();
-            Ok(rows.len())
+            Ok((rows.len(), pairs, targets, folder_renames))
         });
-        match result {
-            Ok(n) => {
-                self.set_message(format!("タグを保存しました（{n} 件）"), false, cx);
-                true
-            }
+        let (n, pairs, targets, folder_renames) = match result {
+            Ok(r) => r,
             Err(e) => {
                 self.set_message(e, true, cx);
-                false
+                return false;
             }
+        };
+        let mut text = format!("タグを保存しました（{n} 件）");
+        let request = if !pairs.is_empty() && !targets.is_empty() {
+            text += &format!(
+                "。{} 件の名前のタグを置き換えます（メインウィンドウで確認）",
+                targets.len()
+            );
+            if !folder_renames.is_empty() {
+                text += "。フォルダ名をエイリアスに合わせるのは、置き換えの後に「フォルダ名を合わせる」で行います";
+            }
+            Some(Request::ReplaceTags { targets, pairs })
+        } else if !folder_renames.is_empty() {
+            text += &format!(
+                "。エイリアスに合わせて {} 個のフォルダの名前を変えます（メインウィンドウで確認）",
+                folder_renames.len()
+            );
+            Some(Request::RenameMany {
+                items: folder_renames,
+            })
+        } else {
+            None
+        };
+        self.set_message(text, false, cx);
+        if let Some(request) = request {
+            self.request(request, cx);
         }
+        true
+    }
+
+    /// メインウィンドウに名前の変更を頼む（確認画面・取り消しはほかの操作と同じ）。
+    fn request(&mut self, request: Request, cx: &mut Context<Self>) {
+        let result = self.main.update(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.force_preview = true;
+            ws.request(request, window, cx);
+        });
+        if result.is_err() {
+            self.set_message("メインウィンドウが見つかりません", true, cx);
+        }
+    }
+
+    /// 「フォルダ名を合わせる」: タグを名付けたフォルダの名前を、登録したエイリアスにする（R-120）。
+    fn apply_fix(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(fix) = self
+            .rows
+            .get(ix)
+            .map(|r| r.fix.clone())
+            .filter(|f| !f.is_empty())
+        else {
+            return;
+        };
+        self.request(Request::RenameMany { items: fix }, cx);
+    }
+
+    /// タグ名順・エイリアス順に並べる（すぐ反映。R-119）。
+    fn sort(&mut self, by_alias: bool, cx: &mut Context<Self>) {
+        if let Some(ws) = self.workspace.upgrade() {
+            ws.update(cx, |ws, cx| {
+                let key = |ws: &Workspace, t: &fc_core::registry::TagEntry| {
+                    if by_alias {
+                        ws.tag_alias(&t.name)
+                            .unwrap_or_else(|| t.name.to_string())
+                            .to_lowercase()
+                    } else {
+                        t.name.to_string()
+                    }
+                };
+                let mut tags = ws.registry.tags.clone();
+                tags.sort_by_cached_key(|t| key(ws, t));
+                ws.registry.tags = tags;
+                ws.capturing = None;
+                ws.save_registry(cx);
+                cx.notify();
+            });
+        }
+        self.set_message(
+            if by_alias {
+                "エイリアス順に並べました"
+            } else {
+                "タグ名順に並べました"
+            },
+            false,
+            cx,
+        );
     }
 
     /// 「保存」: タグ名・エイリアスの変更を反映する。
@@ -283,6 +443,7 @@ impl TagsWindow {
         // 自分で変えた行も作り直すため、保存の前の状態は捨てる
         if self.commit(None, cx) {
             self.snapshot.clear();
+            self.seen.1 = u64::MAX;
             self.rows.clear();
             self.sync(window, cx);
         }
@@ -301,6 +462,7 @@ impl TagsWindow {
             }
             window.focus(&self.new_tag.read(cx).focus_handle(cx));
             self.snapshot.clear();
+            self.seen.1 = u64::MAX;
             self.rows.clear();
             self.sync(window, cx);
         }
@@ -405,18 +567,88 @@ impl TagsWindow {
 }
 
 impl Workspace {
-    /// タグの管理のウィンドウに出す登録の一覧。
+    /// タグを名付けたフォルダ（タグが1つだけで、親から継承していない物）と、その名前（タグを除く）。
+    pub(crate) fn named_folders(
+        &self,
+    ) -> std::collections::BTreeMap<TagName, Vec<(PathBuf, String)>> {
+        let inherited = |dir: &std::path::Path, tag: &TagName| {
+            dir.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .and_then(|n| fc_core::TaggedName::parse(n, true))
+                .is_some_and(|p| p.tags.contains(tag))
+        };
+        self.idx
+            .index
+            .single_tag_folders()
+            .into_iter()
+            .map(|(tag, dirs)| {
+                let named = dirs
+                    .into_iter()
+                    .filter(|d| !inherited(d, &tag))
+                    .filter_map(|d| {
+                        let name = d.file_name()?.to_str()?.to_owned();
+                        let base = fc_core::TaggedName::parse(&name, true)?
+                            .base
+                            .trim()
+                            .to_owned();
+                        (!base.is_empty()).then_some((d, base))
+                    })
+                    .collect();
+                (tag, named)
+            })
+            .collect()
+    }
+
+    /// タグの管理のウィンドウに出す登録の一覧と、矛盾の警告（R-120）。
     fn tag_rows_data(&self) -> Vec<TagData> {
+        let named = self.named_folders();
         self.registry
             .tags
             .iter()
             .map(|t| {
-                (
-                    t.name.clone(),
-                    t.alias.clone(),
-                    t.add_key.clone(),
-                    self.tag_alias(&t.name),
-                )
+                let folders = named.get(&t.name).map(Vec::as_slice).unwrap_or_default();
+                let (warning, fix) = match t.alias.as_deref() {
+                    Some(alias) => {
+                        let bad: Vec<&(PathBuf, String)> =
+                            folders.iter().filter(|(_, b)| b != alias).collect();
+                        if bad.is_empty() {
+                            (None, Vec::new())
+                        } else {
+                            let mut names: Vec<&str> = bad.iter().map(|(_, b)| b.as_str()).collect();
+                            names.sort();
+                            names.dedup();
+                            (
+                                Some(format!(
+                                    "フォルダ名「{}」がエイリアスと違います（{} 個）",
+                                    names.join("」「"),
+                                    bad.len()
+                                )),
+                                bad.iter().map(|(p, _)| (p.clone(), alias.to_owned())).collect(),
+                            )
+                        }
+                    }
+                    None => {
+                        let mut names: Vec<&str> = folders.iter().map(|(_, b)| b.as_str()).collect();
+                        names.sort();
+                        names.dedup();
+                        let warning = (names.len() > 1).then(|| {
+                            format!(
+                                "このタグのフォルダ名が複数あります（「{}」）。エイリアスを決めてください",
+                                names.join("」「")
+                            )
+                        });
+                        (warning, Vec::new())
+                    }
+                };
+                TagData {
+                    name: t.name.clone(),
+                    alias: t.alias.clone(),
+                    key: t.add_key.clone(),
+                    shown: self.tag_alias(&t.name),
+                    warning,
+                    fix,
+                }
             })
             .collect()
     }
@@ -630,6 +862,26 @@ impl Render for TagsWindow {
                             .on_click(cx.listener(move |this, _, _, cx| this.remove(ix, cx))),
                     ),
             );
+            // 矛盾があれば行の下に赤字で出し、直せるものは「フォルダ名を合わせる」を出す（R-120）
+            if let Some(warning) = row.warning.clone() {
+                let fixable = !row.fix.is_empty();
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pl(px(66.0))
+                        .text_xs()
+                        .child(div().text_color(gpui::red()).child(format!("⚠ {warning}")))
+                        .when(fixable, |d| {
+                            d.child(
+                                button(("tag-fix", ix), "フォルダ名を合わせる", false).on_click(
+                                    cx.listener(move |this, _, _, cx| this.apply_fix(ix, cx)),
+                                ),
+                            )
+                        }),
+                );
+            }
         }
 
         // タグが複数のフォルダのエイリアスの問い合わせ
@@ -717,7 +969,7 @@ impl Render for TagsWindow {
                         Some((text, true)) => d.text_color(gpui::red()).child(text.clone()),
                         Some((text, false)) => d.text_color(theme.fg_muted).child(text.clone()),
                         None => d.text_color(theme.fg_muted).child(
-                            "タグは英小文字で始まる2文字（日付は y26・r08 のように3文字）。タグ名を変えても、ファイル名のタグは変わりません",
+                            "タグは英小文字で始まる2文字（日付は y26・r08 のように3文字）。タグ名・エイリアスを変えると、ファイル・フォルダの名前も変えます（確認画面を出します）",
                         ),
                     }),
             )
@@ -733,6 +985,15 @@ impl Render for TagsWindow {
                                 None,
                             ))
                             .on_click(cx.listener(|this, _, _, cx| this.add_folder_tags(cx))),
+                    )
+                    // タグ名順・エイリアス順に並べる（R-119）
+                    .child(
+                        button(("tags-sort-name", 0), "タグ名順", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.sort(false, cx))),
+                    )
+                    .child(
+                        button(("tags-sort-alias", 0), "エイリアス順", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.sort(true, cx))),
                     )
                     .child(div().flex_1())
                     .child(

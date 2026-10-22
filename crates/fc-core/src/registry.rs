@@ -30,6 +30,10 @@ pub struct Registry {
     /// Locations の並び（既定の場所も含む。ドラッグで並べ替えたとき。R-080）。無い場所は後ろに元の順で並ぶ。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub location_order: Vec<PathBuf>,
+    /// 左ペインの Locations（R-123。Targets と Locations を1つにした並び）。空なら、従来の Locations
+    /// （既定の場所＋追加した場所、並べ替えた順）と Targets から作る（[`Registry::migrate_places`]）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +204,49 @@ impl Registry {
         all
     }
 
+    /// Targets と Locations を1つの Locations にする（R-123）。`defaults` は既定の場所。作ったら `true`。
+    /// 並びは従来の Locations（並べ替えた順）の後に、Locations に無い Targets を元の順で続ける。
+    /// Targets のショートカット（`folders` の `key`）はそのまま残す（キーでの移動は引き続き使える）。
+    pub fn migrate_places(&mut self, defaults: &[PathBuf]) -> bool {
+        if !self.places.is_empty() {
+            return false;
+        }
+        let all: Vec<((), PathBuf)> = defaults
+            .iter()
+            .chain(self.locations.iter())
+            .map(|p| ((), p.clone()))
+            .collect();
+        let mut places: Vec<PathBuf> = self
+            .ordered_locations(all)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        for f in &self.folders {
+            if !places.contains(&f.path) {
+                places.push(f.path.clone());
+            }
+        }
+        places.dedup();
+        self.places = places;
+        true
+    }
+
+    /// Locations に場所を足す（R-123）。登録済みなら何もしない。
+    pub fn add_place(&mut self, path: PathBuf) -> bool {
+        if self.places.contains(&path) {
+            return false;
+        }
+        self.places.push(path);
+        true
+    }
+
+    /// Locations から場所を外す（その場所のショートカットも外す。R-123）。
+    pub fn remove_place(&mut self, path: &Path) {
+        self.places.retain(|p| p != path);
+        self.folders.retain(|f| f.path != path);
+        self.locations.retain(|p| p != path);
+    }
+
     /// `items` の `from` 番目を `to` 番目へ動かす（ドラッグでの並べ替え。R-080）。範囲外なら何もしない。
     pub fn move_item<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
         if from == to || from >= items.len() || to >= items.len() {
@@ -237,6 +284,7 @@ impl Registry {
                 .locations
                 .iter_mut()
                 .chain(self.location_order.iter_mut())
+                .chain(self.places.iter_mut())
             {
                 if let Ok(rest) = l.strip_prefix(from) {
                     *l = if rest.as_os_str().is_empty() {
@@ -373,5 +421,35 @@ mod tests {
                 .is_err()
         );
         assert_eq!(r.tags.len(), 2);
+    }
+
+    #[test]
+    fn migrate_places_merges_targets() {
+        let mut r = Registry {
+            folders: vec![
+                FolderEntry {
+                    path: PathBuf::from("/a"),
+                    key: Some("1".into()),
+                },
+                FolderEntry {
+                    path: PathBuf::from("/home"),
+                    key: None,
+                },
+            ],
+            locations: vec![PathBuf::from("/v")],
+            location_order: vec![PathBuf::from("/v"), PathBuf::from("/home")],
+            ..Registry::default()
+        };
+        assert!(r.migrate_places(&[PathBuf::from("/home"), PathBuf::from("/")]));
+        assert_eq!(
+            r.places,
+            ["/v", "/home", "/", "/a"].map(PathBuf::from).to_vec()
+        );
+        // 2回目は何もしない
+        assert!(!r.migrate_places(&[]));
+        r.remove_place(Path::new("/a"));
+        assert!(r.folders.iter().all(|f| f.path != Path::new("/a")));
+        assert!(r.add_place(PathBuf::from("/b")));
+        assert!(!r.add_place(PathBuf::from("/b")));
     }
 }

@@ -65,13 +65,17 @@ impl Workspace {
         input
     }
 
-    /// 表示中のフォルダの名前（タグを除いた部分）。新規タグのエイリアスの既定に使う（R-107）。
+    /// 新規タグのエイリアスの既定（R-107・R-122）: 選んだフォルダの名前（複数なら最も上の階層の物）、
+    /// フォルダを選んでいなければ表示中のフォルダの名前。タグは除く。
     pub(crate) fn current_folder_base(&self) -> String {
-        let Some(name) = self
-            .current
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-        else {
+        let folder = self
+            .selection_entries()
+            .iter()
+            .filter(|e| e.is_dir())
+            .map(|e| e.path.clone())
+            .min_by_key(|p| p.components().count())
+            .unwrap_or_else(|| self.current.clone());
+        let Some(name) = folder.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             return String::new();
         };
         fc_core::TaggedName::parse(&name, true)
@@ -148,8 +152,12 @@ impl Workspace {
             self.capturing = None;
             self.save_registry(cx);
         }
+        // 左ペインのフォルダのメニューから開いたときは、そのフォルダに付ける（R-123）
+        let subject = self.menu_subject.take();
         self.close_dialog(window, cx);
+        self.menu_subject = subject;
         self.add_tags(vec![name], window, cx);
+        self.menu_subject = None;
     }
 
     pub(crate) fn render_new_tag(

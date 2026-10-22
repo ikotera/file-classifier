@@ -27,6 +27,19 @@ const ICONS: &[(&str, &str)] = &[
         CHEVRON_PATH,
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#,
     ),
+    // 左ペインの下の設定・タグの管理のボタン（R-117。SF Symbols の gearshape・tag と同じ形）
+    (
+        "icons/gear.svg",
+        stroke_svg!(
+            r#"<circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.7M8 12.7v1.7M1.6 8h1.7M12.7 8h1.7M3.5 3.5l1.2 1.2M11.3 11.3l1.2 1.2M3.5 12.5l1.2-1.2M11.3 4.7l1.2-1.2"/><circle cx="8" cy="8" r="4.6"/>"#
+        ),
+    ),
+    (
+        "icons/tag.svg",
+        stroke_svg!(
+            r#"<path d="M2.5 2.5h5.2l5.8 5.8-5.2 5.2-5.8-5.8z"/><circle cx="5.3" cy="5.3" r="1"/>"#
+        ),
+    ),
     (
         "icons/back.svg",
         stroke_svg!(r#"<path d="M10.5 2.5 5 8l5.5 5.5" stroke-width="1.8"/>"#),

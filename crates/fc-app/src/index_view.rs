@@ -32,6 +32,8 @@ pub(crate) struct IndexState {
     save_scheduled: bool,
     /// ステータスバーの右側に出す状態（走査中など）。
     pub status: Option<String>,
+    /// 索引を変えるたびに増やす（タグの管理のウィンドウが、索引から求める警告を作り直す目安。R-120）。
+    pub revision: u64,
 }
 
 impl Workspace {
@@ -45,6 +47,7 @@ impl Workspace {
                 .await;
             this.update(cx, |this, cx| {
                 this.idx.index = loaded;
+                this.idx.revision += 1;
                 this.refresh_aliases(cx);
                 this.scan_index(false, cx);
             })
@@ -58,7 +61,17 @@ impl Workspace {
         if self.idx.scanning {
             return;
         }
-        let (roots, skip) = index::default_roots(&self.registry.locations);
+        // Locations の場所も走査する（Macintosh HD（/）は大きすぎるので除く。R-123）
+        let mut extra: Vec<std::path::PathBuf> = self
+            .registry
+            .places
+            .iter()
+            .filter(|p| p.as_path() != std::path::Path::new("/"))
+            .cloned()
+            .collect();
+        // 浅い物から並べ、中の場所を重ねて走査しない
+        extra.sort_by_key(|p| p.components().count());
+        let (roots, skip) = index::default_roots(&extra);
         let now = now_secs();
         let todo: Vec<PathBuf> = roots
             .into_iter()
@@ -98,6 +111,7 @@ impl Workspace {
                     .update(cx, |this, cx| {
                         if let Some(found) = found {
                             this.idx.index.replace_root(&root, found, now_secs());
+                            this.idx.revision += 1;
                             this.save_index_later(cx);
                         }
                     })
@@ -120,6 +134,7 @@ impl Workspace {
     /// 表示したフォルダの中身を索引に反映する。
     pub(crate) fn index_listing(&mut self, dir: &Path, entries: &[Entry], cx: &mut Context<Self>) {
         self.idx.index.update_dir(dir, entries);
+        self.idx.revision += 1;
         self.save_index_later(cx);
     }
 
@@ -129,6 +144,7 @@ impl Workspace {
             return;
         }
         self.idx.index.apply_renames(renames);
+        self.idx.revision += 1;
         self.save_index_later(cx);
         self.refresh_aliases(cx);
     }
@@ -208,6 +224,7 @@ impl Workspace {
                 // 消えていた項目は索引から外す
                 if !missing.is_empty() {
                     this.idx.index.forget(&missing);
+                    this.idx.revision += 1;
                     this.save_index_later(cx);
                 }
                 if let Some(s) = &mut this.search {

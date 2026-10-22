@@ -49,6 +49,10 @@ impl Workspace {
                         }))
                         .w(px(680.0))
                         .max_h(gpui::relative(0.8))
+                        // 設定画面はタブを替えても大きさを変えない（ボタンの位置が動かないように。R-115）
+                        .when(matches!(self.dialog, Some(Dialog::Settings(_))), |d| {
+                            d.h(px(600.0)).max_h(gpui::relative(0.9))
+                        })
                         .flex()
                         .flex_col()
                         .p_4()
@@ -199,20 +203,32 @@ impl Workspace {
             );
         }
         use crate::search_engines::SettingsTab;
-        // 外見・操作・バックアップ・エラーのタブに分ける（R-113）
-        let mut tabs = div().flex().gap_1().flex_shrink_0();
+        // 外見・操作・バックアップ・エラーのタブ（R-113）。macOS のセグメンテッドコントロールの見た目にする（R-116）
+        let mut tabs = div()
+            .flex()
+            .flex_shrink_0()
+            .p(px(2.0))
+            .gap(px(2.0))
+            .rounded(px(7.0))
+            .bg(theme.button_active);
         for (k, tab) in SettingsTab::ALL.into_iter().enumerate() {
             let selected = state.tab == tab;
             tabs = tabs.child(
                 div()
                     .id(("settings-tab", k))
+                    .min_w(px(84.0))
+                    .flex()
+                    .justify_center()
                     .px_3()
-                    .py_1()
-                    .rounded_md()
+                    .py(px(3.0))
+                    .rounded(px(5.0))
                     .text_sm()
+                    .text_color(theme.fg)
                     .cursor_pointer()
                     .when(selected, |d| {
-                        d.bg(theme.selection).text_color(theme.selection_fg)
+                        d.bg(theme.popover_bg)
+                            .shadow_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
                     })
                     .when(!selected, |d| d.hover(|s| s.bg(theme.hover)))
                     .child(tab.label())
@@ -310,14 +326,8 @@ impl Workspace {
             .gap_3()
             .flex_1()
             .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_base().child("設定"))
-                    .child(tabs),
-            )
+            .child(div().flex().justify_center().child(tabs))
+            .child(div().h(px(1.0)).flex_shrink_0().bg(theme.border))
             .child(body);
         div()
             .flex()

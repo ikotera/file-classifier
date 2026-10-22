@@ -127,8 +127,9 @@ builtin_keys! {
     "cmd-g" => ToggleHidden,
     "cmd-," => OpenSettings,
     // タグとエイリアスの管理のウィンドウ（R-110）
-    "cmd-shift-t" => OpenTags,
-    "cmd-t" => TogglePreview,
+    "cmd-t" => OpenTags,
+    // Quick Look ペイン（R-118。⌘Q は終了のまま）
+    "cmd-w" => TogglePreview,
     // 圧縮・解凍などの実行中の処理を止める（Esc でも止まる。R-065）
     "cmd-." => CancelJob,
     // Enter は確認画面では「実行」、それ以外では名前変更（Finder と同じ。名前変更は Space でも始める。R-061）
@@ -249,6 +250,10 @@ pub struct Workspace {
     pub(crate) op_label: Option<String>,
     /// 実行中のバックアップ（R-114）。
     pub(crate) backup: Option<crate::backup_view::BackupRun>,
+    /// 右クリックメニューの対象を、右ペインの選択の代わりにこの項目にする（左ペインのフォルダのメニュー。R-123）。
+    pub(crate) menu_subject: Option<Vec<Rc<Entry>>>,
+    /// 次の要求で、確認なしの設定でも確認画面を出す（タグの管理からの名前の変更。R-120）。
+    pub(crate) force_preview: bool,
 }
 
 /// 右ペインに表示している場所（R-034。タグの一覧は仮想フォルダとして履歴に入る）。
@@ -369,6 +374,8 @@ impl Workspace {
             errlog: fc_core::errlog::ErrorLog::new(data.error_log_file()),
             op_label: None,
             backup: None,
+            force_preview: false,
+            menu_subject: None,
             data,
             registry,
             current: start.clone(),
@@ -411,6 +418,8 @@ impl Workspace {
             released_images: Vec::new(),
         };
         window.set_rem_size(px(this.ui.appearance.font_size));
+        // 従来の Targets と Locations を1つの Locations にする（初回だけ。R-123）
+        this.migrate_places(cx);
         this.load(start, cx);
         this.start_index(cx);
         this.start_backup_scheduler(cx);
@@ -808,6 +817,9 @@ impl Workspace {
 
     /// 右ペインで選択中の項目。行を選んでいなくて、表示中のフォルダ自体を選んでいれば、そのフォルダ（R-081）。
     pub(crate) fn selection_entries(&self) -> Vec<Rc<Entry>> {
+        if let Some(subject) = &self.menu_subject {
+            return subject.clone();
+        }
         let rows = self.tree.selection();
         if !rows.is_empty() || !self.folder_selected || self.search.is_some() {
             return rows;
@@ -950,12 +962,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.busy {
-            return;
+            self.force_preview = false;
+            return self.set_message(
+                "ほかの処理の実行中です。終わってからもう一度行ってください",
+                false,
+                cx,
+            );
         }
         self.busy = true;
         self.set_message(format!("確認中… {}", request.describe()), false, cx);
         // 名前変更は入力画面で確認済みなので、問題が無ければ確認画面を重ねない
-        let confirmed = matches!(request, Request::Rename { .. } | Request::RenameMany { .. });
+        // タグの管理から頼んだ名前の変更（R-120）は、確認なしの設定でも確認画面を必ず出す
+        let forced = std::mem::take(&mut self.force_preview);
+        let confirmed =
+            !forced && matches!(request, Request::Rename { .. } | Request::RenameMany { .. });
         // 継承でサブフォルダが自動タグのフォルダになっても、その中のファイルへの付与は提案しない（R-043）
         self.chain_after = !matches!(request, Request::ApplyAutoTags { .. });
         let (config, vocab, data_dir) = (
@@ -978,6 +998,7 @@ impl Workspace {
                         cx,
                     );
                 } else if skipped > 0
+                    || forced
                     || (this.confirm_enabled() && !confirmed)
                     || plan.items.iter().any(|i| !i.issues.is_empty())
                 {
@@ -1371,26 +1392,12 @@ impl Workspace {
 
     pub(crate) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dialog = None;
+        self.menu_subject = None;
         window.focus(&self.focus);
         cx.notify();
     }
 
     // ---- ショートカットの変更（R-004） ----
-
-    pub(crate) fn start_capture(
-        &mut self,
-        slot: KeySlot,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        window.focus(&self.focus);
-        self.capturing = Some(slot);
-        self.set_message(
-            "割り当てるキーを押してください（Esc で中止、Delete で解除）",
-            false,
-            cx,
-        );
-    }
 
     /// ショートカットを割り当てる。組み込みのキーや、他の項目と重なるキーは拒否する。
     fn assign_key(&mut self, slot: KeySlot, key: Option<String>, cx: &mut Context<Self>) {
@@ -1908,7 +1915,7 @@ impl Workspace {
                     "preview",
                     "icons/preview.svg",
                     "プレビューを表示／隠す",
-                    Some("⌘T"),
+                    Some("⌘W"),
                     true,
                     self.show_preview,
                 )
@@ -2583,7 +2590,7 @@ impl Workspace {
                                 search_location(
                                     &entry,
                                     self.search.as_ref(),
-                                    &self.registry.locations,
+                                    &self.registry.places,
                                 ),
                                 |d, loc| {
                                     d.child(

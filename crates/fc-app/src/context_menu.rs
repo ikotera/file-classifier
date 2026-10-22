@@ -75,6 +75,12 @@ impl ArchiveOp {
 
 pub(crate) enum MenuPage {
     Main,
+    /// 左ペインのフォルダを右クリックしたとき（R-123）。メニューの対象はそのフォルダで、先頭に右ペインの
+    /// 選択項目の「ここに移動」「ここにコピー」を出す。
+    Place {
+        dest: PathBuf,
+        items: Vec<PathBuf>,
+    },
     /// 一覧のタグの札を右クリックしたとき（R-052）。
     Chip(TagName),
 }
@@ -147,9 +153,59 @@ impl Workspace {
     }
 
     pub(crate) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu_subject = None;
         if self.context_menu.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// 左ペインのフォルダを右クリックしたとき（R-123）。右ペインと同じメニューを、そのフォルダを対象に出す。
+    pub(crate) fn open_place_menu(
+        &mut self,
+        dest: PathBuf,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let Some(entry) = fc_core::listing::entry_for(&dest) else {
+            return self.set_message(
+                format!("フォルダを読めません: {}", dest.display()),
+                true,
+                cx,
+            );
+        };
+        window.focus(&self.focus);
+        // 「ここに移動」「ここにコピー」の対象は、右ペインで選んでいる項目（行を選んでいるときだけ）
+        let items: Vec<PathBuf> = self
+            .tree
+            .selection()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        self.menu_subject = Some(vec![std::rc::Rc::new(entry)]);
+        self.context_menu = Some(ContextMenu {
+            position,
+            page: MenuPage::Place { dest, items },
+            submenu: None,
+        });
+        cx.notify();
+    }
+
+    /// メニューの項目を実行する。左ペインのフォルダのメニューでは、実行の間だけ対象をそのフォルダにする。
+    fn run_menu_action(
+        &mut self,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subject = self.menu_subject.take();
+        self.close_context_menu(cx);
+        self.menu_subject = subject;
+        f(self, window, cx);
+        self.menu_subject = None;
     }
 
     /// 選択中の項目を圧縮・解凍・変換する（R-019）。全て出来上がったら元はゴミ箱へ移し、⌘Z で戻せるよう記録する。
@@ -377,6 +433,45 @@ impl Workspace {
             String::new()
         };
         let mut v = Vec::new();
+        // 左ペインのフォルダ: 右ペインの選択項目をここへ移す・写す（R-123）
+        if let MenuPage::Place { dest, items } = page {
+            let k = items.len();
+            let label = |verb: &str| {
+                if k > 0 {
+                    format!("{verb}（{k} 項目）")
+                } else {
+                    format!("{verb}（右ペインで項目を選んでください）")
+                }
+            };
+            let (move_items, move_dest) = (items.clone(), dest.clone());
+            v.push(MenuEntry::run(
+                label("ここに移動"),
+                "⌘クリック",
+                k > 0,
+                move |this, w, cx| {
+                    this.menu_subject = None;
+                    this.request(
+                        fc_core::plan::Request::Move {
+                            targets: move_items.clone(),
+                            dest: move_dest.clone(),
+                        },
+                        w,
+                        cx,
+                    );
+                },
+            ));
+            let (copy_items, copy_dest) = (items.clone(), dest.clone());
+            v.push(MenuEntry::run(
+                label("ここにコピー"),
+                "",
+                k > 0,
+                move |this, w, cx| {
+                    this.menu_subject = None;
+                    this.duplicate(copy_items.clone(), copy_dest.clone(), w, cx);
+                },
+            ));
+            v.push(MenuEntry::Separator);
+        }
         if let MenuPage::Chip(tag) = page {
             let label = format!("タグ「{}」を除去{n}", self.tag_display(tag));
             let t = tag.clone();
@@ -606,8 +701,12 @@ impl Workspace {
                                 }))
                                 .when(enabled, |d| {
                                     d.on_click(cx.listener(move |this, _, window, cx| {
-                                        this.close_context_menu(cx);
-                                        f(this, window, cx);
+                                        let f = f.clone();
+                                        this.run_menu_action(
+                                            move |this, w, cx| f(this, w, cx),
+                                            window,
+                                            cx,
+                                        );
                                     }))
                                 }),
                             // マウスを載せるとサブメニューを右側に開く（R-056）
@@ -691,7 +790,10 @@ impl Workspace {
                             menu_item("new-tag", &theme, true, false)
                                 .child(div().flex_1().truncate().child("新規タグ…"))
                                 .on_click(cx.listener(|this, _, window, cx| {
+                                    // 新規タグの入力の間も対象を保つ（入力画面を閉じるまで）
+                                    let subject = this.menu_subject.take();
                                     this.close_context_menu(cx);
+                                    this.menu_subject = subject;
                                     this.open_new_tag(window, cx);
                                 })),
                         );
@@ -705,12 +807,18 @@ impl Workspace {
                             menu_item(("tag", ix), &theme, true, false)
                                 .child(div().flex_1().truncate().child(self.tag_display(tag)))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.close_context_menu(cx);
-                                    if adding {
-                                        this.add_tags(vec![t.clone()], window, cx);
-                                    } else {
-                                        this.remove_tags(vec![t.clone()], window, cx);
-                                    }
+                                    let t = t.clone();
+                                    this.run_menu_action(
+                                        move |this, w, cx| {
+                                            if adding {
+                                                this.add_tags(vec![t], w, cx);
+                                            } else {
+                                                this.remove_tags(vec![t], w, cx);
+                                            }
+                                        },
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         );
                     }

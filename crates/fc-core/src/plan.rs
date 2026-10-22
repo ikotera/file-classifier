@@ -35,6 +35,11 @@ pub enum Request {
     Rename { target: PathBuf, base: String },
     /// 複数の項目の名前（タグと拡張子を除いた部分）をそれぞれ変える（R-062〜R-064 のブロック編集）。
     RenameMany { items: Vec<(PathBuf, String)> },
+    /// タグを別のタグに置き換える（タグの管理でタグ名を変えたとき。R-120）。`pairs` は（前, 後）。
+    ReplaceTags {
+        targets: Vec<PathBuf>,
+        pairs: Vec<(TagName, TagName)>,
+    },
     /// フォルダへ移動する（R-002）。移動先で自動タグがオンなら、そのタグも付ける（R-010）。
     Move {
         targets: Vec<PathBuf>,
@@ -64,6 +69,10 @@ impl Request {
             }
             Self::RemoveTags { targets, tags: t } => {
                 format!("タグ削除 [{}]（{} 件）", tags(t), targets.len())
+            }
+            Self::ReplaceTags { targets, pairs } => {
+                let p: Vec<String> = pairs.iter().map(|(a, b)| format!("{a} → {b}")).collect();
+                format!("タグの置き換え [{}]（{} 件）", p.join(", "), targets.len())
             }
             Self::Rename { target, base } => format!("名前変更 {} → {base}", name(target)),
             Self::RenameMany { items } => match items.as_slice() {
@@ -180,19 +189,36 @@ impl<'a> Planner<'a> {
     pub fn plan(&mut self, request: &Request) -> Plan {
         let mut draft = Draft::default();
         match request {
+            // 違う階層の項目を一緒に選んだときは、深い物から順に名前を変える（親を先に変えると、
+            // 中の項目のパスが古くなって失敗するため。R-121）
             Request::AddTags { targets, tags } => {
-                for t in targets {
+                for t in deepest_first(targets.iter()) {
                     self.retag(&mut draft, t, |cur| cur.extend(tags.iter().cloned()));
                 }
             }
             Request::RemoveTags { targets, tags } => {
-                for t in targets {
+                for t in deepest_first(targets.iter()) {
                     self.retag(&mut draft, t, |cur| cur.retain(|c| !tags.contains(c)));
+                }
+            }
+            Request::ReplaceTags { targets, pairs } => {
+                for t in deepest_first(targets.iter()) {
+                    self.retag(&mut draft, t, |cur| {
+                        for c in cur.iter_mut() {
+                            if let Some((_, to)) = pairs.iter().find(|(from, _)| from == c) {
+                                *c = to.clone();
+                            }
+                        }
+                    });
                 }
             }
             Request::Rename { target, base } => self.rename_base(&mut draft, target, base),
             Request::RenameMany { items } => {
-                for (target, base) in items {
+                let order = deepest_first(items.iter().map(|(p, _)| p));
+                for target in order {
+                    let Some((_, base)) = items.iter().find(|(p, _)| p == target) else {
+                        continue;
+                    };
                     self.rename_base(&mut draft, target, base);
                 }
             }
@@ -322,6 +348,19 @@ impl<'a> Planner<'a> {
         };
         Some((name.to_owned(), meta.is_dir()))
     }
+}
+
+/// 中に別の対象を含むフォルダがあれば、深い物から順に（同じ深さは元の順）。無ければ元の順のまま。
+fn deepest_first<'p>(paths: impl Iterator<Item = &'p PathBuf>) -> Vec<&'p PathBuf> {
+    let mut v: Vec<&PathBuf> = paths.collect();
+    let set: std::collections::HashSet<&Path> = v.iter().map(|p| p.as_path()).collect();
+    let nested = v
+        .iter()
+        .any(|p| p.ancestors().skip(1).any(|a| set.contains(a)));
+    if nested {
+        v.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    }
+    v
 }
 
 /// ロックされているか（ユーザーかシステムの「変更不可」「追記のみ」の印。Finder の「ロック」は `uchg`）。
@@ -512,6 +551,44 @@ mod tests {
             },
         );
         assert_eq!(names(&p), [("b{iv}.pdf".into(), "b.pdf".into())]);
+    }
+
+    #[test]
+    fn nested_targets_all_retagged() {
+        // 違う階層の項目を一緒に選んでも、全て付く（R-121）
+        let tmp = tempdir();
+        let r = tmp.path();
+        fs::create_dir_all(r.join("dir/sub")).unwrap();
+        fs::write(r.join("dir/sub/a.pdf"), "").unwrap();
+        let targets = vec![r.join("dir"), r.join("dir/sub"), r.join("dir/sub/a.pdf")];
+        let p = plan(
+            r,
+            Request::AddTags {
+                targets,
+                tags: vec![t("iv")],
+            },
+        );
+        assert_eq!(p.ready_count(), 3);
+        let journal = crate::journal::Journal::new(r.join("j.jsonl"));
+        let out = crate::exec::execute(&p, &journal, None).unwrap();
+        assert!(out.failed.is_empty(), "{:?}", out.failed);
+        assert!(r.join("dir{iv}/sub{iv}/a{iv}.pdf").exists());
+    }
+
+    #[test]
+    fn replace_tag() {
+        let tmp = tempdir();
+        let r = tmp.path();
+        fs::write(r.join("a{wk_tx}.pdf"), "").unwrap();
+        let p = plan(
+            r,
+            Request::ReplaceTags {
+                targets: vec![r.join("a{wk_tx}.pdf")],
+                pairs: vec![(t("wk"), t("wo"))],
+            },
+        );
+        assert!(p.items[0].to.to_string_lossy().contains("wo"));
+        assert!(!p.items[0].to.to_string_lossy().contains("wk"));
     }
 
     #[test]

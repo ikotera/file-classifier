@@ -151,6 +151,26 @@ impl TagIndex {
         a
     }
 
+    /// タグが1つだけのフォルダを、タグごとに（フォルダ名をタグの別名にする候補。R-120）。
+    pub fn single_tag_folders(&self) -> BTreeMap<TagName, Vec<PathBuf>> {
+        let mut map: BTreeMap<TagName, Vec<PathBuf>> = BTreeMap::new();
+        for (p, e) in &self.entries {
+            if let (true, [tag]) = (e.is_dir, e.tags.as_slice()) {
+                map.entry(tag.clone()).or_default().push(p.clone());
+            }
+        }
+        map
+    }
+
+    /// `tag` がそのまま（日付の年の一致ではなく）付いている項目。
+    pub fn exact(&self, tag: &TagName) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| e.tags.contains(tag))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
     /// 記録されているタグと、その項目数（タグ順）。
     pub fn tag_counts(&self) -> BTreeMap<TagName, usize> {
         let mut counts = BTreeMap::new();
