@@ -212,13 +212,13 @@ impl Workspace {
     /// 進み具合をステータスバーに出し、途中で止めると、それまでに作った物を消して元に戻す（R-065）。
     fn archive_op(&mut self, op: ArchiveOp, window: &mut Window, cx: &mut Context<Self>) {
         let targets = self.selected_paths();
-        if targets.is_empty() || self.busy {
+        if targets.is_empty() {
             return;
         }
-        self.busy = true;
+        // ほかの処理と同時に動かせる（R-132）
         let job = Job::new(op.label(), targets.len());
         let (permille, cancel) = (job.permille.clone(), job.cancel.clone());
-        self.start_job(job, window, cx);
+        let id = self.start_job(job, window, cx);
         let journal = self.journal.clone();
         let trash_folder = self.config.network_trash.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -275,14 +275,13 @@ impl Workspace {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.job = None;
+                this.end_job(id);
                 match result {
                     Some((r, created)) => {
                         this.select_after_reload = Some(created);
                         this.finish(r, &format!("{}: ", op.label()), false, window, cx)
                     }
                     None => {
-                        this.busy = false;
                         this.set_message(
                             format!("{}をキャンセルし、元に戻しました", op.label()),
                             false,

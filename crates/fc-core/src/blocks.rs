@@ -63,8 +63,13 @@ impl Bracket {
         format!("{open}{close}")
     }
 
+    /// 名前を分けるときにブロックとみなす括弧の開き。鉤括弧「」は会話や題名の引用に使うことが多いので、
+    /// ブロックとみなさない（R-130。ボタンで当てることはできる）。
     fn opening(c: char) -> Option<Bracket> {
-        Self::ALL.into_iter().find(|b| b.chars().0 == c)
+        Self::ALL
+            .into_iter()
+            .filter(|b| *b != Bracket::Corner)
+            .find(|b| b.chars().0 == c)
     }
 }
 
@@ -286,10 +291,11 @@ fn common_suffix(texts: &[&str]) -> String {
     out.into_iter().collect()
 }
 
-/// 編集後のブロック1つ。`source` は元の列（新しく足したブロックなら `None`）。
+/// 編集後のブロック1つ。`origins` は元の列（新しく足したブロックなら空。融合したブロックは複数。R-129）。
+/// 型の ＊ は、＊ を持つ元の列の ＊ にあたる部分に、前から順に置き換わる（余った ＊ は最後の物）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit {
-    pub source: Option<usize>,
+    pub origins: Vec<usize>,
     /// 編集後の型。＊ はそれぞれの名前の、元の列の ＊ にあたる部分に置き換わる。
     pub pattern: String,
     pub bracket: BracketChoice,
@@ -303,23 +309,36 @@ pub fn apply(names: &[Vec<Block>], cols: &[Column], edits: &[Edit], sep: Separat
             let out: Vec<Block> = edits
                 .iter()
                 .filter_map(|e| {
-                    let (variable, own_bracket) = match e.source {
-                        Some(c) => {
-                            // この名前に元のブロックが無ければ、そのブロックは作らない
-                            let b = blocks.get(c)?;
-                            (
-                                cols.get(c).map_or("", |col| col.variable(&b.text)),
-                                b.bracket,
-                            )
-                        }
-                        None => ("", None),
-                    };
+                    // 元の列のブロックがこの名前に1つも無ければ、そのブロックは作らない
+                    let present: Vec<&Block> =
+                        e.origins.iter().filter_map(|c| blocks.get(*c)).collect();
+                    if !e.origins.is_empty() && present.is_empty() {
+                        return None;
+                    }
+                    let own_bracket = present.first().and_then(|b| b.bracket);
+                    let variables: Vec<&str> = e
+                        .origins
+                        .iter()
+                        .filter(|c| cols.get(**c).is_some_and(|col| col.wildcard))
+                        .map(|c| {
+                            blocks
+                                .get(*c)
+                                .zip(cols.get(*c))
+                                .map_or("", |(b, col)| col.variable(&b.text))
+                        })
+                        .collect();
+                    let mut k = 0;
                     let text: String = e
                         .pattern
                         .chars()
                         .map(|ch| {
                             if is_wildcard(ch) {
-                                variable.to_owned()
+                                let v = variables
+                                    .get(k.min(variables.len().saturating_sub(1)))
+                                    .copied()
+                                    .unwrap_or("");
+                                k += 1;
+                                v.to_owned()
                             } else {
                                 ch.to_string()
                             }
@@ -337,12 +356,26 @@ pub fn apply(names: &[Vec<Block>], cols: &[Column], edits: &[Edit], sep: Separat
         .collect()
 }
 
+/// 2つのブロックを1つにした型（R-129・R-131）。括弧は文字としてそのまま残し、区切り記号は入れない。
+/// 括弧が名前ごとに違う（「元のまま」）ブロックは文字にできないので `None`。
+pub fn fuse(left: (&str, BracketChoice), right: (&str, BracketChoice)) -> Option<String> {
+    let render = |(text, bracket): (&str, BracketChoice)| match bracket {
+        BracketChoice::Set(Some(b)) => {
+            let (open, close) = b.chars();
+            Some(format!("{open}{text}{close}"))
+        }
+        BracketChoice::Set(None) => Some(text.to_owned()),
+        BracketChoice::Keep => None,
+    };
+    Some(render(left)? + &render(right)?)
+}
+
 /// 列をそのままの編集にする（編集画面の初期状態）。
 pub fn initial_edits(cols: &[Column]) -> Vec<Edit> {
     cols.iter()
         .enumerate()
         .map(|(i, c)| Edit {
-            source: Some(i),
+            origins: vec![i],
             pattern: c.pattern(),
             bracket: c.bracket,
         })
@@ -383,8 +416,8 @@ mod tests {
         // R-062 の例: 並べ替え・編集・前後に追加
         let names = vec![split("confidential 令和8年_報告書1@営業2課(ドラフト)")];
         let cols = columns(&names);
-        let e = |source, pattern: &str, bracket| Edit {
-            source,
+        let e = |source: Option<usize>, pattern: &str, bracket| Edit {
+            origins: source.into_iter().collect(),
             pattern: pattern.to_owned(),
             bracket,
         };
@@ -448,6 +481,46 @@ mod tests {
         let out = apply(&names, &cols, &edits, Separator::Space);
         assert_eq!(out[0], "令和8年 レポート1 営業2課 (ドラフト)");
         assert_eq!(out[2], "令和8年 レポート 経理 【ドラフト】");
+    }
+
+    #[test]
+    fn corner_brackets_are_not_blocks() {
+        // 「」はブロックとみなさない（R-130）
+        assert_eq!(texts(&split("題名「春」_2026")), ["題名「春」", "2026"]);
+    }
+
+    #[test]
+    fn fused_blocks_keep_each_wildcard() {
+        // 融合したブロックは、元の列それぞれの ＊ を前から順に引き継ぐ（R-129）
+        let names = vec![split("a1_b1"), split("a2_b2")];
+        let cols = columns(&names);
+        let pattern = fuse(
+            (&cols[0].pattern(), cols[0].bracket),
+            (&cols[1].pattern(), cols[1].bracket),
+        )
+        .unwrap();
+        assert_eq!(pattern, "a＊b＊");
+        let edits = vec![Edit {
+            origins: vec![0, 1],
+            pattern,
+            bracket: BracketChoice::Set(None),
+        }];
+        assert_eq!(
+            apply(&names, &cols, &edits, Separator::Space),
+            ["a1b1", "a2b2"]
+        );
+        // 括弧は文字として残る（非ブロック化。R-131）
+        assert_eq!(
+            fuse(
+                ("報告書", BracketChoice::Set(None)),
+                ("2024", BracketChoice::Set(Some(Bracket::Paren)))
+            ),
+            Some("報告書(2024)".to_owned())
+        );
+        assert_eq!(
+            fuse(("a", BracketChoice::Keep), ("b", BracketChoice::Set(None))),
+            None
+        );
     }
 
     #[test]

@@ -136,6 +136,10 @@ impl Workspace {
             Ok(name) => name,
             Err(e) => return set_error(self, e, cx),
         };
+        // 既存のタグ・エイリアスと矛盾しないか（R-124）
+        if let Err(e) = self.check_new_tag(&name, &alias) {
+            return set_error(self, e, cx);
+        }
         if !self.registry.tags.iter().any(|t| t.name == name) {
             let mut rows: Vec<(Option<TagName>, TagName, Option<String>)> = self
                 .registry
@@ -158,6 +162,73 @@ impl Workspace {
         self.menu_subject = subject;
         self.add_tags(vec![name], window, cx);
         self.menu_subject = None;
+    }
+
+    /// 新しいタグとエイリアスが、既存のタグ・エイリアスと矛盾しないか（R-124）。
+    /// エイリアスがほかのタグの表示名・タグ名と同じ、または登録済みのタグに別のエイリアスを付けようとしているとき。
+    pub(crate) fn check_new_tag(&self, name: &TagName, alias: &str) -> Result<(), String> {
+        let alias = alias.trim();
+        if alias.is_empty() {
+            return Ok(());
+        }
+        for t in self.registry.tags.iter().filter(|t| t.name != *name) {
+            if self.tag_alias(&t.name).as_deref() == Some(alias) {
+                return Err(format!(
+                    "エイリアス「{alias}」は、タグ {} の表示名に使われています",
+                    t.name
+                ));
+            }
+            if t.name.as_str() == alias {
+                return Err(format!(
+                    "エイリアス「{alias}」は、登録済みのタグ名と同じです"
+                ));
+            }
+        }
+        if self.registry.tags.iter().any(|t| t.name == *name)
+            && let Some(current) = self.tag_alias(name)
+            && current != alias
+        {
+            return Err(format!(
+                "タグ {name} は登録済みで、表示名は「{current}」です（変えるときはタグの管理で）"
+            ));
+        }
+        Ok(())
+    }
+
+    /// `tag` を `targets` に付けたとき、そのタグの表示名とフォルダ名が食い違うようになるフォルダ（R-124）。
+    /// タグの無いフォルダに付けると、そのフォルダの名前がタグの別名の候補になるため。
+    pub(crate) fn alias_conflicts(
+        &self,
+        tag: &TagName,
+        targets: &[std::path::PathBuf],
+    ) -> Vec<String> {
+        let shown = self.tag_alias(tag);
+        let mut out = Vec::new();
+        for dir in targets.iter().filter(|p| p.is_dir()) {
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(parsed) = fc_core::TaggedName::parse(name, true) else {
+                continue;
+            };
+            let inherited = dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .and_then(|n| fc_core::TaggedName::parse(n, true))
+                .is_some_and(|p| p.tags.contains(tag));
+            let base = parsed.base.trim();
+            if !parsed.tags.is_empty() || inherited || base.is_empty() || tag.is_backup() {
+                continue;
+            }
+            match &shown {
+                Some(a) if a != base => out.push(format!(
+                    "フォルダ「{base}」に {tag} を付けると、表示名「{a}」とフォルダ名が食い違います"
+                )),
+                _ => {}
+            }
+        }
+        out
     }
 
     pub(crate) fn render_new_tag(

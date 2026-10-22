@@ -117,6 +117,19 @@ impl Workspace {
             .gap_2()
             .min_h_0()
             .child(div().text_base().child(plan.description.clone()))
+            .when_some(self.preview_note.clone(), |d, note| {
+                d.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(gpui::red().opacity(0.5))
+                        .text_xs()
+                        .text_color(gpui::red())
+                        .child(format!("⚠ {note}")),
+                )
+            })
             .child(list)
             .child(
                 div()

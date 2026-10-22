@@ -174,7 +174,12 @@ impl Workspace {
 
     /// 別名（自動タグのフォルダ名）を、索引と表示中のフォルダから集め直す。
     pub(crate) fn refresh_aliases(&mut self, cx: &mut Context<Self>) {
-        self.aliases = self.idx.index.aliases();
+        // ゴミ箱の中の物は、タグの別名（と、その食い違いの警告）に入れない（R-126）
+        let trash = self.config.network_trash.clone();
+        self.aliases = self
+            .idx
+            .index
+            .aliases_except(|p| fc_core::index::in_trash(p, &trash));
         self.note_aliases(cx);
     }
 

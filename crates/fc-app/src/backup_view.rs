@@ -307,6 +307,7 @@ impl Workspace {
         } else {
             // 個々の失敗は記録済みなので、まとめの行は記録に足さない
             self.message = Some((format!("{text}。詳しくは設定の「エラー」"), true));
+            self.message_link = report.errors.first().map(|(p, _)| p.clone());
             cx.notify();
         }
     }
@@ -598,7 +599,7 @@ impl Workspace {
                     .child("エラーの記録はありません"),
             );
         }
-        for e in errors {
+        for (k, e) in errors.iter().enumerate() {
             list = list.child(
                 div()
                     .flex()
@@ -617,8 +618,27 @@ impl Workspace {
                             .child(e.op.clone()),
                     )
                     .child(div().text_color(gpui::red()).child(e.message.clone()))
+                    // 場所は青字で、クリックするとそのフォルダを開く（R-125）
                     .when(!e.path.is_empty(), |d| {
-                        d.child(div().text_color(theme.fg_muted).child(e.path.clone()))
+                        let path = PathBuf::from(&e.path);
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(crate::workspace::folder_link(
+                                    SharedString::from(format!("err-link:{k}")),
+                                    &path,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.fg_muted)
+                                        .child(e.path.clone()),
+                                ),
+                        )
                     }),
             );
         }

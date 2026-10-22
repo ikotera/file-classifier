@@ -124,10 +124,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.busy = true;
+        // ほかの処理と同時に動かせる（R-132）
         let job = Job::new("複製".to_owned(), paths.len());
         let (permille, cancel) = (job.permille.clone(), job.cancel.clone());
-        self.start_job(job, window, cx);
+        let id = self.start_job(job, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -157,8 +157,7 @@ impl Workspace {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.job = None;
-                this.busy = false;
+                this.end_job(id);
                 match result {
                     None => this.set_message("複製をキャンセルし、作った物を消しました", false, cx),
                     Some((made, failed)) => {

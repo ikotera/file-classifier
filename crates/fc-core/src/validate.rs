@@ -20,6 +20,11 @@ const RESERVED_NAMES: [&str; 22] = [
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+/// 名前に使えない文字か（Windows で使えない記号と制御文字。macOS でも `/` と `:` は使えない。R-127）。
+pub fn is_forbidden_char(c: char) -> bool {
+    FORBIDDEN_CHARS.contains(&c) || c.is_control()
+}
+
 /// 名前の問題の種類。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NameProblem {
@@ -49,6 +54,9 @@ impl fmt::Display for NameProblem {
                     f,
                     "名前が長すぎます（UTF-16 で {n} 単位。上限 {MAX_NAME_UTF16_UNITS}）"
                 )
+            }
+            Self::ForbiddenChar(c @ ('/' | ':')) => {
+                write!(f, "macOS・Windows で使えない文字 {c:?} を含みます")
             }
             Self::ForbiddenChar(c) => write!(f, "Windows で使えない文字 {c:?} を含みます"),
             Self::ControlChar => write!(f, "制御文字を含みます"),

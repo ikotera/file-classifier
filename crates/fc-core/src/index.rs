@@ -142,9 +142,14 @@ impl TagIndex {
 
     /// 索引の中の自動タグのフォルダ名（タグの別名。R-027・R-028）。
     pub fn aliases(&self) -> FolderAliases {
+        self.aliases_except(|_| false)
+    }
+
+    /// [`Self::aliases`] と同じだが、`skip` の項目（ゴミ箱の中など。R-126）を除く。
+    pub fn aliases_except(&self, skip: impl Fn(&Path) -> bool) -> FolderAliases {
         let mut a = FolderAliases::default();
         for (p, e) in &self.entries {
-            if e.is_dir && e.tags.len() == 1 {
+            if e.is_dir && e.tags.len() == 1 && !skip(p) {
                 a.add_folder(p);
             }
         }
@@ -181,6 +186,15 @@ impl TagIndex {
         }
         counts
     }
+}
+
+/// ゴミ箱の中のパスか（macOS の `.Trash`・`.Trashes`、ネットワークドライブのゴミ箱フォルダ `trash_name`）。
+/// ゴミ箱に移した物はタグの矛盾の判定に入れない（R-126）。
+pub fn in_trash(path: &Path, trash_name: &str) -> bool {
+    path.components().any(|c| {
+        let c = c.as_os_str().to_string_lossy();
+        c == ".Trash" || c == ".Trashes" || (!trash_name.is_empty() && c == trash_name)
+    })
 }
 
 /// 既定の走査の起点と、走査しない場所。起点はホームと iCloud Drive（あれば）に、追加の場所を加える。
@@ -377,5 +391,14 @@ mod tests {
         assert_eq!(back.scanned_at(r), Some(1));
         fs::write(&path, "{broken").unwrap();
         assert!(TagIndex::load(&path).is_empty());
+    }
+
+    #[test]
+    fn trash_paths() {
+        // ゴミ箱の中の物はタグの矛盾の判定に入れない（R-126）
+        assert!(in_trash(Path::new("/Volumes/r/ゴミ箱/a{wk}"), "ゴミ箱"));
+        assert!(in_trash(Path::new("/Users/me/.Trash/a"), "ゴミ箱"));
+        assert!(in_trash(Path::new("/Volumes/x/.Trashes/501/a"), ""));
+        assert!(!in_trash(Path::new("/Volumes/r/書籍/a"), "ゴミ箱"));
     }
 }

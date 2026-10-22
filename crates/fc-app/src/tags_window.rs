@@ -67,6 +67,8 @@ struct TagData {
     warning: Option<String>,
     /// フォルダの名前をエイリアスに合わせる名前の変更（パス, 新しい名前（タグと拡張子を除く））。
     fix: Vec<(PathBuf, String)>,
+    /// 警告に関わるフォルダ（青字で出し、クリックで開く。R-125）。
+    folders: Vec<PathBuf>,
 }
 
 struct Row {
@@ -77,6 +79,7 @@ struct Row {
     shown: Option<String>,
     warning: Option<String>,
     fix: Vec<(PathBuf, String)>,
+    folders: Vec<PathBuf>,
     tag_input: Entity<TextInput>,
     alias_input: Entity<TextInput>,
 }
@@ -247,6 +250,7 @@ impl TagsWindow {
                     r.shown = d.shown.clone();
                     r.warning = d.warning.clone();
                     r.fix = d.fix.clone();
+                    r.folders = d.folders.clone();
                     r
                 }
                 None => Row {
@@ -256,6 +260,7 @@ impl TagsWindow {
                     shown: d.shown.clone(),
                     warning: d.warning.clone(),
                     fix: d.fix.clone(),
+                    folders: d.folders.clone(),
                     tag_input: new_input("タグ名", name.as_str(), window, cx),
                     alias_input: new_input(
                         "エイリアス",
@@ -307,6 +312,10 @@ impl TagsWindow {
                 let name = ws.parse_tag_input(&tag)?;
                 if before.is_none() && ws.registry.tags.iter().any(|t| t.name == name) {
                     return Err(format!("タグ {name} は登録済みです"));
+                }
+                // 新しいタグは、既存のタグ・エイリアスと矛盾しないか確かめる（R-124）
+                if before.is_none() {
+                    ws.check_new_tag(&name, &alias)?;
                 }
                 rows.push((before, name, Some(alias)));
             }
@@ -391,6 +400,16 @@ impl TagsWindow {
         if result.is_err() {
             self.set_message("メインウィンドウが見つかりません", true, cx);
         }
+    }
+
+    /// メインウィンドウでフォルダを開く（R-125）。
+    fn reveal(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.main
+            .update(cx, |ws, window, cx| {
+                window.activate_window();
+                ws.reveal(&path, cx);
+            })
+            .ok();
     }
 
     /// 「フォルダ名を合わせる」: タグを名付けたフォルダの名前を、登録したエイリアスにする（R-120）。
@@ -583,9 +602,12 @@ impl Workspace {
             .single_tag_folders()
             .into_iter()
             .map(|(tag, dirs)| {
+                // ゴミ箱の中の物と、もう無い物（消した・動かした）は矛盾の判定に入れない（R-126）
                 let named = dirs
                     .into_iter()
+                    .filter(|d| !fc_core::index::in_trash(d, &self.config.network_trash))
                     .filter(|d| !inherited(d, &tag))
+                    .filter(|d| d.is_dir())
                     .filter_map(|d| {
                         let name = d.file_name()?.to_str()?.to_owned();
                         let base = fc_core::TaggedName::parse(&name, true)?
@@ -641,7 +663,20 @@ impl Workspace {
                         (warning, Vec::new())
                     }
                 };
+                let involved: Vec<PathBuf> = if warning.is_some() {
+                    match t.alias.as_deref() {
+                        Some(alias) => folders
+                            .iter()
+                            .filter(|(_, b)| b != alias)
+                            .map(|(p, _)| p.clone())
+                            .collect(),
+                        None => folders.iter().map(|(p, _)| p.clone()).collect(),
+                    }
+                } else {
+                    Vec::new()
+                };
                 TagData {
+                    folders: involved,
                     name: t.name.clone(),
                     alias: t.alias.clone(),
                     key: t.add_key.clone(),
@@ -873,6 +908,27 @@ impl Render for TagsWindow {
                         .pl(px(66.0))
                         .text_xs()
                         .child(div().text_color(gpui::red()).child(format!("⚠ {warning}")))
+                        // 関わるフォルダは青字で、クリックするとメインウィンドウで開く（R-125）
+                        .children(row.folders.iter().take(5).enumerate().map(|(k, path)| {
+                            let target = path.clone();
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            div()
+                                .id(SharedString::from(format!("tag-folder:{ix}:{k}")))
+                                .text_color(gpui::blue())
+                                .cursor_pointer()
+                                .hover(|s| s.underline())
+                                .child(format!("📁 {name}"))
+                                .tooltip(crate::chrome::Tooltip::text(
+                                    format!("クリックで開く: {}", path.display()),
+                                    None,
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reveal(target.clone(), cx)
+                                }))
+                        }))
                         .when(fixable, |d| {
                             d.child(
                                 button(("tag-fix", ix), "フォルダ名を合わせる", false).on_click(

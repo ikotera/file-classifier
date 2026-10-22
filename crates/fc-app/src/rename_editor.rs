@@ -56,6 +56,38 @@ pub(crate) struct RenameEditor {
     /// 新しく作ったフォルダの名前を付けているか（R-099）。元の名前の欄は空で始まり、空のまま閉じたときは
     /// 「名称未設定フォルダ」のまま残す。
     new_folder: bool,
+    /// ドラッグ中のブロックを落としたときの動き（落とす先のブロック・融合か移動か・動かすブロック。R-129）。
+    drop_hint: Option<(usize, DropAction, usize)>,
+}
+
+/// ブロックを別のブロックの上に落としたときの動き（R-129）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DropAction {
+    /// 2つのブロックを1つにする（隣のブロックの近い側に軽く重ねたとき）。
+    Fuse,
+    /// その位置へ動かす（隣のブロックの遠い側まで動かしたときは入れ替え）。
+    Move,
+}
+
+/// `from` のブロックを `to` のブロックの上に落としたときの動き。`right_half` はブロックの右半分か。
+fn drop_action(from: usize, to: usize, right_half: bool) -> Option<DropAction> {
+    if from == to {
+        None
+    } else if to == from + 1 {
+        Some(if right_half {
+            DropAction::Move
+        } else {
+            DropAction::Fuse
+        })
+    } else if to + 1 == from {
+        Some(if right_half {
+            DropAction::Fuse
+        } else {
+            DropAction::Move
+        })
+    } else {
+        Some(DropAction::Move)
+    }
 }
 
 struct Target {
@@ -66,8 +98,8 @@ struct Target {
 
 struct BlockBox {
     input: Entity<TextInput>,
-    /// 元の列（前後に足した欄なら `None`）。
-    source: Option<usize>,
+    /// 元の列（前後に足した欄なら空。融合したブロックは複数。R-129）。
+    origins: Vec<usize>,
     bracket: BracketChoice,
     /// 選んでいるか（R-072）。
     selected: bool,
@@ -198,6 +230,7 @@ impl Workspace {
                         sep: Separator::Underscore,
                         anchor: None,
                         removed: Vec::new(),
+                        drop_hint: None,
                         engine: engine.name,
                         engine_url: engine.url,
                         message: None,
@@ -235,7 +268,7 @@ impl RenameEditor {
             .boxes
             .iter()
             .map(|b| Edit {
-                source: b.source,
+                origins: b.origins.clone(),
                 pattern: b.input.read(cx).content().to_owned(),
                 bracket: b.bracket,
             })
@@ -243,8 +276,9 @@ impl RenameEditor {
         blocks::apply(&self.names, &self.cols, &edits, self.sep)
     }
 
-    /// 変更後の名前の問題（項目ごと）。空の名前と、同じフォルダで重なる名前。
-    fn problems(&self, results: &[String]) -> Vec<Option<&'static str>> {
+    /// 変更後の名前の問題（項目ごと）。空の名前、同じフォルダで重なる名前、使えない記号・長すぎる名前
+    /// （元の名前に無かった問題だけ。R-127）。
+    fn problems(&self, results: &[String]) -> Vec<Option<String>> {
         let key = |t: &Target, r: &str| {
             (
                 t.path.parent().map(PathBuf::from),
@@ -266,11 +300,19 @@ impl RenameEditor {
                 if r.trim().is_empty() && self.new_folder {
                     None
                 } else if r.trim().is_empty() {
-                    Some("名前が空になります")
+                    Some("名前が空になります".to_owned())
                 } else if dup.contains(&key(t, r)) {
-                    Some("同じ名前が重なります")
+                    Some("同じ名前が重なります".to_owned())
                 } else {
-                    None
+                    let old = t
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    fc_core::validate::check_rename(&old, &format!("{r}{}", t.suffix))
+                        .into_iter()
+                        .find(|i| i.severity == fc_core::validate::Severity::Error)
+                        .map(|i| i.problem.to_string())
                 }
             })
             .collect()
@@ -348,11 +390,17 @@ impl RenameEditor {
         self.cols = blocks::columns(&self.names);
         self.anchor = None;
         self.removed.clear();
-        let mut boxes = vec![self.new_block_box(None, "", BracketChoice::Set(None), window, cx)];
+        let mut boxes =
+            vec![self.new_block_box(Vec::new(), "", BracketChoice::Set(None), window, cx)];
         for (i, c) in self.cols.clone().iter().enumerate() {
-            boxes.push(self.new_block_box(Some(i), &c.pattern(), c.bracket, window, cx));
+            boxes.push(self.new_block_box(vec![i], &c.pattern(), c.bracket, window, cx));
         }
-        boxes.push(self.new_block_box(None, "", BracketChoice::Set(None), window, cx));
+        boxes.push(self.new_block_box(Vec::new(), "", BracketChoice::Set(None), window, cx));
+        // 一番左のブロックを選んでおく（前の空の欄の次。R-128）
+        if boxes.len() > 2 {
+            boxes[1].selected = true;
+            self.anchor = Some(1);
+        }
         // 最初のブロックに入力を移す（元の名前の欄を編集しているときは移さない）
         if focus_first && let Some(first) = boxes.get(1).or(boxes.first()) {
             window.focus(&first.input.read(cx).focus_handle(cx));
@@ -362,13 +410,13 @@ impl RenameEditor {
 
     fn new_block_box(
         &mut self,
-        source: Option<usize>,
+        origins: Vec<usize>,
         text: &str,
         bracket: BracketChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> BlockBox {
-        let input = Self::input(if source.is_some() { "" } else { "＋" }, text, window, cx);
+        let input = Self::input(if origins.is_empty() { "＋" } else { "" }, text, window, cx);
         cx.subscribe_in(
             &input,
             window,
@@ -382,7 +430,7 @@ impl RenameEditor {
         .detach();
         BlockBox {
             input,
-            source,
+            origins,
             bracket,
             selected: false,
         }
@@ -434,6 +482,103 @@ impl RenameEditor {
             let b = self.boxes.remove(from);
             self.boxes.insert(to, b);
             self.anchor = None;
+            cx.notify();
+        }
+    }
+
+    /// 隣り合う2つのブロック（`left` と `left + 1`）を1つにする（R-129・R-131）。括弧は文字として残す。
+    fn fuse_blocks(&mut self, left: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let right = left + 1;
+        if right >= self.boxes.len() {
+            return false;
+        }
+        let (l, r) = (&self.boxes[left], &self.boxes[right]);
+        let lt = l.input.read(cx).content().to_owned();
+        let rt = r.input.read(cx).content().to_owned();
+        let Some(pattern) = blocks::fuse((&lt, l.bracket), (&rt, r.bracket)) else {
+            self.message = Some(
+                "括弧が項目ごとに違うブロック（‹›）は融合できません。先に括弧を選んでください"
+                    .into(),
+            );
+            cx.notify();
+            return false;
+        };
+        let mut origins = l.origins.clone();
+        origins.extend(r.origins.iter().copied());
+        let mut fused = self.new_block_box(origins, &pattern, BracketChoice::Set(None), window, cx);
+        fused.selected = true;
+        self.boxes.splice(left..=right, [fused]);
+        self.anchor = Some(left);
+        self.message = None;
+        cx.notify();
+        true
+    }
+
+    /// 「非ブロック化」: 選んだブロックの括弧を文字のまま残し、区切りとして扱わない（左隣のブロックと
+    /// 1つにする。左隣が空の欄なら右隣と。R-131）。
+    fn unblock_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected: Vec<usize> = (0..self.boxes.len())
+            .filter(|&i| self.boxes[i].selected)
+            .collect();
+        // 右から処理すれば、左のブロックの位置は変わらない
+        for &ix in selected.iter().rev() {
+            let empty = |b: &BlockBox, cx: &Context<Self>| b.input.read(cx).content().is_empty();
+            let left_ok = ix > 0 && !empty(&self.boxes[ix - 1], cx);
+            if left_ok {
+                self.fuse_blocks(ix - 1, window, cx);
+            } else if ix + 1 < self.boxes.len() && !empty(&self.boxes[ix + 1], cx) {
+                self.fuse_blocks(ix, window, cx);
+            } else if let BracketChoice::Set(Some(b)) = self.boxes[ix].bracket {
+                // 隣が無ければ、括弧を文字にするだけ
+                let (open, close) = b.chars();
+                let text = format!("{open}{}{close}", self.boxes[ix].input.read(cx).content());
+                self.boxes[ix]
+                    .input
+                    .update(cx, |i, cx| i.set_content(&text, text.len()..text.len(), cx));
+                self.boxes[ix].bracket = BracketChoice::Set(None);
+            }
+        }
+        cx.notify();
+    }
+
+    /// ブロックを別のブロックの上に落としたとき（R-129）。
+    fn drop_block(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let action = match self.drop_hint.take() {
+            Some((t, a, _)) if t == to => Some(a),
+            _ => drop_action(from, to, false),
+        };
+        match action {
+            Some(DropAction::Fuse) => {
+                self.fuse_blocks(from.min(to), window, cx);
+            }
+            Some(DropAction::Move) => self.move_block(from, to, cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// ドラッグ中、マウスの下のブロックと、その左右どちらの半分かから、落としたときの動きを決める（R-129）。
+    fn update_drop_hint(
+        &mut self,
+        to: usize,
+        event: &gpui::DragMoveEvent<BlockDrag>,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = event.event.position;
+        let inside = event.bounds.contains(&pos);
+        let hint = if inside {
+            let from = event.drag(cx).ix;
+            let right_half = pos.x > event.bounds.center().x;
+            drop_action(from, to, right_half).map(|a| (to, a, from))
+        } else {
+            None
+        };
+        if inside {
+            if self.drop_hint != hint {
+                self.drop_hint = hint;
+                cx.notify();
+            }
+        } else if self.drop_hint.is_some_and(|(t, _, _)| t == to) {
+            self.drop_hint = None;
             cx.notify();
         }
     }
@@ -521,6 +666,10 @@ impl Render for RenameEditor {
         let results = self.results(cx);
         let problems = self.problems(&results);
         let can_commit = problems.iter().all(Option::is_none);
+        // ドラッグが終わったら、落とす先の印を消す
+        if !cx.has_active_drag() {
+            self.drop_hint = None;
+        }
         let many = self.targets.len() > 1;
         let engine = self.engine.clone();
         // ブロックの入力欄の幅の上限: ウィンドウの幅いっぱい（R-071）
@@ -589,13 +738,19 @@ impl Render for RenameEditor {
             .flex_wrap()
             .items_center()
             .gap_1p5()
+            // ドラッグ中の札（融合・入れ替え）がブロックの上にはみ出しても切れないよう、上を空ける
+            .pt(px(10.0))
             // ブロックの並びの中（ブロックの外）に落としたときは何もしない。並びの外に落とすと消える（R-068）
             .on_drop(cx.listener(|_, _: &BlockDrag, _, _| {}));
         for (ix, b) in self.boxes.iter().enumerate() {
             let text = b.input.read(cx).content().to_owned();
             // 長いブロックは行の幅いっぱいまで広げる。それでも収まらない分は入力欄の中で横に送る（R-071）
             let width = text_width(&text).clamp(48.0, max_width);
-            let added = b.source.is_none();
+            let added = b.origins.is_empty();
+            let hint = self.drop_hint.filter(|(t, _, _)| *t == ix);
+            // 移動のときは、入る側に線を出す（左から来たら右側、右から来たら左側）
+            let from_left = hint.is_some_and(|(_, _, from)| from < ix);
+            let hint = hint.map(|(_, a, from)| (a, from.abs_diff(ix) == 1));
             let label: SharedString = if text.is_empty() {
                 "（空）".into()
             } else {
@@ -644,12 +799,35 @@ impl Render for RenameEditor {
                 } else {
                     theme.bg
                 })
-                .drag_over::<BlockDrag>(move |s, _, _, _| {
-                    s.border_color(theme.selection).bg(theme.hover)
+                // 隣のブロックの近い側に重ねると融合、遠い側や離れたブロックへは移動（R-129）
+                .relative()
+                .on_drag_move::<BlockDrag>(cx.listener(move |this, e, _, cx| {
+                    this.update_drop_hint(ix, e, cx)
+                }))
+                .on_drop(cx.listener(move |this, d: &BlockDrag, window, cx| {
+                    this.drop_block(d.ix, ix, window, cx)
+                }))
+                .map(|d| match hint {
+                    // 融合: 緑の地と枠、「融合」の札
+                    Some((DropAction::Fuse, _)) => d
+                        .border_2()
+                        .border_color(gpui::green())
+                        .bg(gpui::green().opacity(0.15))
+                        .child(drop_badge("＋ 融合", gpui::green())),
+                    // 移動: 入る側に太い青の線、「入れ替え」（隣）・「移動」の札
+                    Some((DropAction::Move, adjacent)) => {
+                        let d = if from_left {
+                            d.border_r_4()
+                        } else {
+                            d.border_l_4()
+                        };
+                        d.border_color(theme.selection).child(drop_badge(
+                            if adjacent { "⇄ 入れ替え" } else { "→ 移動" },
+                            theme.selection,
+                        ))
+                    }
+                    None => d,
                 })
-                .on_drop(
-                    cx.listener(move |this, d: &BlockDrag, _, cx| this.move_block(d.ix, ix, cx)),
-                )
                 .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
                     this.click_block(ix, e.modifiers(), cx)
                 }))
@@ -665,7 +843,7 @@ impl Render for RenameEditor {
                         .child("⋮⋮")
                         .on_drag(BlockDrag { ix, label }, |d, _, _, cx| cx.new(|_| d.clone()))
                         .tooltip(crate::chrome::Tooltip::text(
-                            "ドラッグで並べ替え・並びの外へドラッグで削除",
+                            "ドラッグ: 隣のブロックの近い側に重ねると融合、遠い側や離れた所へは移動。並びの外へ落とすと削除",
                             None,
                         )),
                 )
@@ -731,6 +909,29 @@ impl Render for RenameEditor {
                     }),
             );
         }
+        // 非ブロック化: 括弧を文字のまま残し、区切りとして扱わない（R-131）
+        let bracket_bar = bracket_bar.child(
+            div()
+                .id("bracket-unblock")
+                .ml_1()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .text_sm()
+                .border_1()
+                .border_color(theme.border)
+                .when(!any_selected, |d| d.text_color(theme.fg_muted.opacity(0.5)))
+                .when(any_selected, |d| {
+                    d.cursor_pointer().hover(|s| s.bg(theme.hover)).on_click(
+                        cx.listener(|this, _, window, cx| this.unblock_selected(window, cx)),
+                    )
+                })
+                .child("非ブロック化")
+                .tooltip(crate::chrome::Tooltip::text(
+                    "括弧の文字はそのまま残し、区切りとして扱わない（隣のブロックと1つにする）",
+                    None,
+                )),
+        );
         let tools = div()
             .flex()
             .items_center()
@@ -877,10 +1078,14 @@ impl Render for RenameEditor {
                                     .child("名称未設定フォルダ（名前を入れないときはこのまま）"),
                             )
                         } else {
-                            d.child(div().truncate().child(format!("{r}{}", t.suffix)))
+                            d.child(
+                                div()
+                                    .truncate()
+                                    .child(highlight_forbidden(format!("{r}{}", t.suffix))),
+                            )
                         }
                     })
-                    .when_some(*problem, |d, p| {
+                    .when_some(problem.clone(), |d, p| {
                         d.child(
                             div()
                                 .flex_shrink_0()
@@ -931,8 +1136,18 @@ impl Render for RenameEditor {
                     .min_w_0()
                     .truncate()
                     .text_xs()
-                    .when_some(self.message.clone(), |d, m| d.text_color(gpui::red()).child(m))
-                    .when(self.message.is_none(), |d| {
+                    .when_some(
+                        // 書き換える前から、名前の問題を出しておく（R-127）
+                        self.message.clone().or_else(|| {
+                            problems
+                                .iter()
+                                .flatten()
+                                .next()
+                                .map(|p| format!("書き換えられません: {p}（プレビューの赤字）"))
+                        }),
+                        |d, m| d.text_color(gpui::red()).child(m),
+                    )
+                    .when(self.message.is_none() && can_commit, |d| {
                         d.text_color(theme.fg_muted)
                             .child("タグと拡張子はそのまま残ります。ファイルの名前は「書き換え」で変わります")
                     }),
@@ -1010,4 +1225,51 @@ fn text_width(text: &str) -> f32 {
         .map(|c| if c.is_ascii() { 8.0 } else { 14.0 })
         .sum::<f32>()
         + 12.0
+}
+
+/// ドラッグ中のブロックの上に出す札（融合・入れ替え・移動。R-129）。
+fn drop_badge(text: &'static str, color: gpui::Hsla) -> impl IntoElement {
+    div()
+        .absolute()
+        .top(px(-10.0))
+        .right(px(4.0))
+        .px_1p5()
+        .rounded_full()
+        .bg(color)
+        .text_color(gpui::white())
+        .text_xs()
+        .child(text)
+}
+
+/// 使えない記号（Windows で使えない記号と制御文字）を赤字にした名前（R-127）。
+fn highlight_forbidden(text: String) -> gpui::StyledText {
+    let red = gpui::HighlightStyle {
+        color: Some(gpui::red()),
+        font_weight: Some(gpui::FontWeight::BOLD),
+        ..Default::default()
+    };
+    let ranges: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = text
+        .char_indices()
+        .filter(|(_, c)| fc_core::validate::is_forbidden_char(*c))
+        .map(|(i, c)| (i..i + c.len_utf8(), red))
+        .collect();
+    gpui::StyledText::new(text).with_highlights(ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_actions() {
+        // 右隣の左半分（近い側）は融合、右半分（遠い側）は入れ替え（R-129）
+        assert_eq!(drop_action(1, 2, false), Some(DropAction::Fuse));
+        assert_eq!(drop_action(1, 2, true), Some(DropAction::Move));
+        // 左隣は右半分が近い側
+        assert_eq!(drop_action(2, 1, true), Some(DropAction::Fuse));
+        assert_eq!(drop_action(2, 1, false), Some(DropAction::Move));
+        // 離れたブロックへは移動、自分の上では何もしない
+        assert_eq!(drop_action(0, 3, false), Some(DropAction::Move));
+        assert_eq!(drop_action(2, 2, true), None);
+    }
 }

@@ -201,7 +201,9 @@ pub struct Workspace {
     /// 開いているタグの管理のウィンドウ（R-110）。
     pub(crate) tags_window: Option<gpui::WindowHandle<crate::tags_window::TagsWindow>>,
     /// 進み具合を出す時間の掛かる処理（圧縮・解凍など。R-065）。
-    pub(crate) job: Option<Job>,
+    pub(crate) jobs: Vec<Job>,
+    /// 次の処理の番号。
+    next_job_id: u64,
     /// 実行後に、タグが変わった自動タグのフォルダの中のファイルへの付与を提案するか。
     chain_after: bool,
     pub(crate) dialog: Option<Dialog>,
@@ -211,6 +213,8 @@ pub struct Workspace {
     pub(crate) context_menu: Option<crate::context_menu::ContextMenu>,
     /// ステータスバーに出すメッセージと、それがエラーかどうか。
     pub(crate) message: Option<(String, bool)>,
+    /// メッセージに添える、クリックで開けるフォルダ（失敗した項目の場所など。青字。R-125）。
+    pub(crate) message_link: Option<PathBuf>,
     /// ツールバーの検索欄（R-017）。
     search_input: Entity<TextInput>,
     /// 検索中なら、その状態。右ペインには検索結果を表示する。
@@ -252,6 +256,8 @@ pub struct Workspace {
     pub(crate) backup: Option<crate::backup_view::BackupRun>,
     /// 右クリックメニューの対象を、右ペインの選択の代わりにこの項目にする（左ペインのフォルダのメニュー。R-123）。
     pub(crate) menu_subject: Option<Vec<Rc<Entry>>>,
+    /// 確認画面の上に出す注意（タグの表示名との食い違いなど。R-124）。
+    pub(crate) preview_note: Option<String>,
     /// 次の要求で、確認なしの設定でも確認画面を出す（タグの管理からの名前の変更。R-120）。
     pub(crate) force_preview: bool,
 }
@@ -375,6 +381,7 @@ impl Workspace {
             op_label: None,
             backup: None,
             force_preview: false,
+            preview_note: None,
             menu_subject: None,
             data,
             registry,
@@ -392,12 +399,14 @@ impl Workspace {
             clip: None,
             target_dirs: Default::default(),
             target_loading: HashSet::new(),
-            job: None,
+            jobs: Vec::new(),
+            next_job_id: 1,
             chain_after: true,
             dialog: None,
             capturing: None,
             context_menu: None,
             message,
+            message_link: None,
             search_input,
             search: None,
             search_content: false,
@@ -442,7 +451,28 @@ impl Workspace {
             )]);
         }
         self.message = Some((text, is_error));
+        self.message_link = None;
         cx.notify();
+    }
+
+    /// メッセージに、クリックで開けるフォルダを添える（R-125）。`set_message` の後に呼ぶ。
+    pub(crate) fn link_message(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.message_link = Some(path);
+        cx.notify();
+    }
+
+    /// フォルダなら開き、ファイルならそのフォルダを開いて選ぶ（エラーの中のフォルダ名のクリック。R-125）。
+    pub(crate) fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if path.is_dir() {
+            return self.navigate(path.to_owned(), cx);
+        }
+        let Some(parent) = path.parent().filter(|p| p.is_dir()) else {
+            return self.set_message(format!("見つかりません: {}", path.display()), false, cx);
+        };
+        self.ui
+            .selections
+            .insert(parent.to_owned(), vec![path.to_owned()]);
+        self.navigate(parent.to_owned(), cx);
     }
 
     /// エラーの記録に足す（R-112）。書けなくても操作は止めない。
@@ -741,7 +771,9 @@ impl Workspace {
     /// 同じタグに異なるフォルダ名が新たに見つかったら、変更を促す（R-028）。
     pub(crate) fn note_aliases(&mut self, cx: &mut Context<Self>) {
         for row in &self.tree.rows {
-            if row.entry.auto_tag {
+            if row.entry.auto_tag
+                && !fc_core::index::in_trash(&row.entry.path, &self.config.network_trash)
+            {
                 self.aliases.add_folder(&row.entry.path);
             }
         }
@@ -907,6 +939,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let targets = self.selected_paths();
+        // 付けるとタグの表示名とフォルダ名が食い違うときは、確認画面に注意を出す（R-124）
+        let notes: Vec<String> = tags
+            .iter()
+            .flat_map(|t| self.alias_conflicts(t, &targets))
+            .collect();
+        if !notes.is_empty() {
+            self.preview_note = Some(notes.join("\n"));
+            self.force_preview = true;
+        }
         self.request_for_selection(
             targets,
             |targets| Request::AddTags { targets, tags },
@@ -992,6 +1033,7 @@ impl Workspace {
                 this.busy = false;
                 let skipped = plan.items.len() - plan.ready_count();
                 if plan.ready_count() == 0 && skipped == 0 {
+                    this.preview_note = None;
                     this.set_message(
                         format!("変更はありません（変更不要 {} 件）", plan.unchanged),
                         false,
@@ -1017,17 +1059,17 @@ impl Workspace {
     }
 
     pub(crate) fn execute(&mut self, plan: Plan, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || plan.ready_count() == 0 {
+        if plan.ready_count() == 0 {
             return;
         }
-        self.busy = true;
-        // 何件目のどの項目かと経過時間をステータスバーに出し、途中で止められるようにする（R-111）
-        self.op_label = Some(plan.description.clone());
+        // 何件目のどの項目かと経過時間をステータスバーに出し、途中で止められるようにする（R-111）。
+        // 実行中もほかの操作ができる（R-132）
+        let description = plan.description.clone();
         let job = Job::new(plan_label(&plan.description), plan.ready_count());
         let (permille, cancel, detail) =
             (job.permille.clone(), job.cancel.clone(), job.detail.clone());
         let started = job.started;
-        self.start_job(job, window, cx);
+        let id = self.start_job(job, window, cx);
         let journal = self.journal.clone();
         let limit = self.config.batch_size;
         cx.spawn_in(window, async move |this, cx| {
@@ -1057,9 +1099,10 @@ impl Workspace {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.job = None;
+                this.end_job(id);
                 let chain = this.chain_after;
                 let secs = started.elapsed().as_secs_f32();
+                this.op_label = Some(description);
                 this.finish(result, "", chain, window, cx);
                 // かかった時間を添える（R-111）
                 if let Some((text, _)) = &mut this.message
@@ -1085,13 +1128,16 @@ impl Workspace {
                 .spawn(async move { exec::undo(&journal, None) })
                 .await;
             this.update_in(cx, |this, window, cx| match result {
-                Ok((plan, outcome)) => this.finish(
-                    Ok(outcome),
-                    &format!("{}。", plan.description),
-                    false,
-                    window,
-                    cx,
-                ),
+                Ok((plan, outcome)) => {
+                    this.busy = false;
+                    this.finish(
+                        Ok(outcome),
+                        &format!("{}。", plan.description),
+                        false,
+                        window,
+                        cx,
+                    )
+                }
                 Err(e) => {
                     this.busy = false;
                     this.set_message(format!("取り消せません: {e}"), true, cx);
@@ -1112,7 +1158,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.busy = false;
         let outcome = match result {
             Ok(o) => o,
             Err(e) => return self.set_message(format!("記録に失敗しました: {e}"), true, cx),
@@ -1163,6 +1208,9 @@ impl Workspace {
             text += "。⌘Z で取り消せます";
         }
         self.set_message(text, !outcome.failed.is_empty(), cx);
+        if let Some((item, _)) = outcome.failed.first() {
+            self.link_message(item.from.clone(), cx);
+        }
         if !outcome.done.is_empty() {
             self.clear_sizes();
         }
@@ -1392,6 +1440,7 @@ impl Workspace {
 
     pub(crate) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dialog = None;
+        self.preview_note = None;
         self.menu_subject = None;
         window.focus(&self.focus);
         cx.notify();
@@ -1501,6 +1550,7 @@ impl Workspace {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
+                this.busy = false;
                 this.finish(result, "ゴミ箱へ移動: ", false, window, cx)
             })
             .ok();
@@ -2666,8 +2716,18 @@ impl Workspace {
 
     fn render_status(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.tree.selected.len();
-        let (text, is_error) = if let Some(job) = &self.job {
-            (job.status(), false)
+        let (text, is_error) = if let Some(job) = self.jobs.last() {
+            // 同時に動いている処理が複数あれば、最後に始めた物を出し、ほかの数を添える（R-132）
+            let more = self.jobs.len() - 1;
+            let status = job.status();
+            (
+                if more > 0 {
+                    format!("{status}　ほか {more} 件の処理")
+                } else {
+                    status
+                },
+                false,
+            )
         } else if self.loading {
             ("読み込み中…".to_owned(), false)
         } else if let Some(search) = self.search.as_ref().filter(|s| s.running) {
@@ -2720,9 +2780,32 @@ impl Workspace {
             } else {
                 theme.fg_muted
             })
-            .child(div().flex_1().min_w_0().truncate().child(text))
-            .when_some(self.job.as_ref(), |d, job| {
-                d.child(self.render_job_controls(job, theme, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().min_w_0().truncate().child(text))
+                    // 失敗した項目のフォルダ（青字。クリックで開く。R-125）
+                    .when_some(
+                        self.message_link
+                            .clone()
+                            .filter(|_| self.job_count() == 0 && !self.loading),
+                        |d, path| d.child(folder_link("status-link", &path, cx)),
+                    ),
+            )
+            .children({
+                let compact = self.jobs.len() > 1;
+                let mut controls = Vec::new();
+                for job in &self.jobs {
+                    controls.push(
+                        self.render_job_controls(job, compact, theme, cx)
+                            .into_any_element(),
+                    );
+                }
+                controls
             })
             // 実行中のバックアップ（R-114）
             .children(self.render_backup_status(theme, cx))
@@ -2862,7 +2945,7 @@ impl Render for Workspace {
                 )
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                if this.job.is_some() {
+                if !this.jobs.is_empty() {
                     this.cancel_job(cx);
                 } else if this.context_menu.is_some() {
                     this.close_context_menu(cx);
@@ -3104,6 +3187,39 @@ fn format_time(time: Option<SystemTime>) -> String {
     )
 }
 
+/// クリックで開けるフォルダ名（青字。R-125）。ファイルならそのフォルダの名前を出し、開いて選ぶ。
+pub(crate) fn folder_link(
+    id: impl Into<gpui::ElementId>,
+    path: &Path,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
+    let target = path.to_owned();
+    let folder = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let name = folder.file_name().map_or_else(
+        || folder.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .text_color(gpui::blue())
+        .cursor_pointer()
+        .hover(|s| s.underline())
+        .child(format!("📁 {name}"))
+        .tooltip(crate::chrome::Tooltip::text(
+            format!("クリックで開く: {}", path.display()),
+            None,
+        ))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            window.focus(&this.focus);
+            this.reveal(&target, cx);
+        }))
+}
+
 /// 計画の説明（「タグ付与 [wk]（10 件）」など）から、件数の括弧を除いた処理の名前。
 fn plan_label(description: &str) -> String {
     description
@@ -3115,6 +3231,8 @@ fn plan_label(description: &str) -> String {
 
 /// 進み具合を出す時間の掛かる処理（R-065）。処理の側が `permille` を更新し、`cancel` を見る。
 pub(crate) struct Job {
+    /// 処理の番号（[`Workspace::start_job`] が付ける）。
+    pub id: u64,
     /// 「zip に圧縮」など。
     pub label: String,
     pub count: usize,
@@ -3130,6 +3248,7 @@ pub(crate) struct Job {
 impl Job {
     pub fn new(label: String, count: usize) -> Self {
         Self {
+            id: 0,
             label,
             count,
             permille: Arc::default(),
@@ -3174,10 +3293,24 @@ impl Job {
 
 impl Workspace {
     /// 処理を始める。終わるまで、ステータスバーの進み具合を描き直し続ける。
-    pub(crate) fn start_job(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
-        self.job = Some(job);
+    /// 処理の番号を返す（終わったら [`Self::end_job`] に渡す）。ほかの処理と同時に動かせる（R-132）。
+    pub(crate) fn start_job(
+        &mut self,
+        mut job: Job,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        job.id = id;
+        let first = self.jobs.is_empty();
+        self.jobs.push(job);
         self.message = None;
         cx.notify();
+        // 描き直しのタイマーは1つで足りる
+        if !first {
+            return id;
+        }
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -3186,7 +3319,7 @@ impl Workspace {
                 let running = this
                     .update(cx, |this, cx| {
                         cx.notify();
-                        this.job.is_some()
+                        !this.jobs.is_empty()
                     })
                     .unwrap_or(false);
                 if !running {
@@ -3195,32 +3328,59 @@ impl Workspace {
             }
         })
         .detach();
+        id
+    }
+
+    /// 処理が終わったとき。
+    pub(crate) fn end_job(&mut self, id: u64) {
+        self.jobs.retain(|j| j.id != id);
+    }
+
+    /// 実行中の処理の数。
+    pub(crate) fn job_count(&self) -> usize {
+        self.jobs.len()
     }
 
     /// 実行中の処理を止める（作りかけと、その処理で作った物は消して元に戻す）。
+    /// 最後に始めた処理を止める（Esc・⌘.）。
     pub(crate) fn cancel_job(&mut self, cx: &mut Context<Self>) {
-        if let Some(job) = &self.job {
+        if let Some(job) = self.jobs.last() {
             job.cancel.store(true, Ordering::Relaxed);
             cx.notify();
         }
     }
 
+    fn cancel_job_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
+            job.cancel.store(true, Ordering::Relaxed);
+            cx.notify();
+        }
+    }
+
+    /// 処理の進み具合の棒とキャンセル。`compact` なら（複数の処理が動いているとき）短い棒と × にし、
+    /// マウスを載せると処理の名前を出す（R-132）。
     fn render_job_controls(
         &self,
         job: &Job,
+        compact: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let theme = *theme;
+        let id = job.id;
         div()
+            .id(("job", id as usize))
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1()
             .pl_2()
+            .when(compact, |d| {
+                d.tooltip(crate::chrome::Tooltip::text(job.status(), None))
+            })
             .child(
                 div()
-                    .w(px(140.0))
+                    .w(px(if compact { 60.0 } else { 140.0 }))
                     .h(px(6.0))
                     .rounded_full()
                     .bg(theme.border)
@@ -3234,7 +3394,7 @@ impl Workspace {
             )
             .child(
                 div()
-                    .id("cancel-job")
+                    .id(("cancel-job", id as usize))
                     .px_2()
                     .rounded_full()
                     .border_1()
@@ -3243,12 +3403,15 @@ impl Workspace {
                     .text_color(theme.fg)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.hover))
-                    .child("キャンセル")
+                    .child(if compact { "×" } else { "キャンセル" })
                     .tooltip(crate::chrome::Tooltip::text(
-                        "処理を止める（圧縮・解凍などは元に戻す。名前の変更・移動は実行済みの分を ⌘Z で戻せる）",
-                        Some("Esc・⌘."),
+                        format!(
+                            "{}を止める（圧縮・解凍などは元に戻す。名前の変更・移動は実行済みの分を ⌘Z で戻せる）",
+                            job.label
+                        ),
+                        Some("Esc・⌘.（最後に始めた処理）"),
                     ))
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.cancel_job_id(id, cx))),
             )
     }
 }
