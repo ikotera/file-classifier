@@ -117,6 +117,11 @@ impl DataDir {
         self.0.join("errors.jsonl")
     }
 
+    /// ネットワークドライブの接続先の記録（R-133）。
+    pub fn mounts_file(&self) -> PathBuf {
+        self.0.join("mounts.toml")
+    }
+
     pub fn load_config(&self) -> Result<Config, LoadError> {
         Ok(read_toml(&self.config_file())?.unwrap_or_default())
     }

@@ -5,6 +5,7 @@ pub mod drag;
 pub mod finder_ext;
 pub mod finder_info;
 pub mod icons;
+pub mod mounts;
 pub mod trash;
 pub mod window;
 

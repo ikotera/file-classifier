@@ -14,6 +14,7 @@ pub mod filename;
 pub mod index;
 pub mod journal;
 pub mod listing;
+pub mod mounts;
 pub mod nfc;
 pub mod plan;
 pub mod preview;

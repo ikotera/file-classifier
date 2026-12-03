@@ -186,7 +186,7 @@ pub struct Workspace {
     pub(crate) tree: Tree,
     /// 読み込みの世代。古い読み込み結果を捨てるために使う。
     pub(crate) generation: u64,
-    loading: bool,
+    pub(crate) loading: bool,
     /// 計画・実行の最中（重ねて実行しない）。
     pub(crate) busy: bool,
     /// 一覧の空いている所をクリックして、表示中のフォルダ自体を選んでいるか（R-081）。
@@ -259,10 +259,23 @@ pub struct Workspace {
     pub(crate) backup: Option<crate::backup_view::BackupRun>,
     /// 右クリックメニューの対象を、右ペインの選択の代わりにこの項目にする（左ペインのフォルダのメニュー。R-123）。
     pub(crate) menu_subject: Option<Vec<Rc<Entry>>>,
+    /// ネットワークドライブの接続先の記録（R-133）。
+    pub(crate) mounts: fc_core::mounts::MountBook,
+    /// この起動の間に接続先を記録したボリューム（同じボリュームで `mount` を何度も動かさない）。
+    pub(crate) mounts_seen: HashSet<String>,
+    /// 再接続中のボリューム名（ステータスバーに「接続中」と出す。R-133）。
+    pub(crate) reconnecting: Option<String>,
     /// 確認画面の上に出す注意（タグの表示名との食い違いなど。R-124）。
     pub(crate) preview_note: Option<String>,
     /// 次の要求で、確認なしの設定でも確認画面を出す（タグの管理からの名前の変更。R-120）。
     pub(crate) force_preview: bool,
+}
+
+/// フォルダの読み込みの結果。
+enum Listed {
+    Done(std::io::Result<Vec<Entry>>),
+    /// つながっていない記録済みのネットワークドライブの中だった（R-133）。
+    Reconnect(crate::mount_view::Reconnect),
 }
 
 /// 右ペインに表示している場所（R-034。タグの一覧は仮想フォルダとして履歴に入る）。
@@ -386,6 +399,12 @@ impl Workspace {
             force_preview: false,
             preview_note: None,
             menu_subject: None,
+            mounts: fc_core::mounts::MountBook::load(&data.mounts_file()).unwrap_or_else(|e| {
+                eprintln!("mounts.toml を読めません: {e}");
+                Default::default()
+            }),
+            mounts_seen: HashSet::new(),
+            reconnecting: None,
             data,
             registry,
             current: start.clone(),
@@ -433,6 +452,8 @@ impl Workspace {
         // 従来の Targets と Locations を1つの Locations にする（初回だけ。R-123）
         this.migrate_places(cx);
         this.load(start, cx);
+        // 今つながっているネットワークドライブの接続先を記録する（R-133）
+        this.record_mounts(None, cx);
         this.start_index(cx);
         this.start_backup_scheduler(cx);
         this
@@ -466,7 +487,8 @@ impl Workspace {
 
     /// フォルダなら開き、ファイルならそのフォルダを開いて選ぶ（エラーの中のフォルダ名のクリック。R-125）。
     pub(crate) fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if path.is_dir() {
+        // つながっていないネットワークドライブの中なら、つないでから開く（ファイルならそのフォルダで選ぶ。R-133）
+        if path.is_dir() || self.needs_reconnect(path) {
             return self.navigate(path.to_owned(), cx);
         }
         let Some(parent) = path.parent().filter(|p| p.is_dir()) else {
@@ -487,8 +509,15 @@ impl Workspace {
 
     // ---- 読み込みと移動 ----
 
-    /// フォルダの中身をバックグラウンドで読み、右ペインに表示する。
-    fn load(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+    /// フォルダの中身をバックグラウンドで読み、右ペインに表示する。フォルダを開く共通の入口
+    /// （左ペイン・パスの表示・戻る/進む・起動時・エラーのリンク等）。
+    /// つながっていない記録済みのネットワークドライブの中なら、つないでから開く（R-133）。
+    pub(crate) fn load(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.reconnecting = None;
+        let reconnect = fc_core::mounts::volume_of(&dir).and_then(|(name, root)| {
+            let url = self.mounts.volumes.get(&name)?.clone();
+            Some((name, root, url))
+        });
         self.clear_search(cx);
         // 前のフォルダで出したサムネイルとプレビューは、メモリから外す
         self.release_thumbnails();
@@ -501,18 +530,41 @@ impl Workspace {
         cx.notify();
         let hidden = self.ui.show_hidden;
         cx.spawn(async move |this, cx| {
-            let result = cx
+            // マウントの判定もここで行う（ネットワークドライブの stat で UI を止めない）
+            let listed = cx
                 .background_executor()
-                .spawn(async move { list_dir_with(&dir, hidden) })
+                .spawn(async move {
+                    match reconnect {
+                        Some((name, root, url)) if !fc_core::mounts::is_mount_point(&root) => {
+                            Listed::Reconnect(crate::mount_view::Reconnect {
+                                dir,
+                                name,
+                                root,
+                                url,
+                            })
+                        }
+                        _ => Listed::Done(list_dir_with(&dir, hidden)),
+                    }
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
+                let result = match listed {
+                    Listed::Done(result) => result,
+                    Listed::Reconnect(r) => return this.reconnect_and_open(r, generation, cx),
+                };
                 this.loading = false;
                 match result {
                     Ok(entries) => {
                         let dir = this.current.clone();
+                        // ネットワークドライブなら接続先を記録する（R-133）
+                        if let Some((name, _)) = fc_core::mounts::volume_of(&dir)
+                            && this.mounts_seen.insert(name.clone())
+                        {
+                            this.record_mounts(Some(name), cx);
+                        }
                         this.index_listing(&dir, &entries, cx);
                         this.tree.set_root(entries);
                         this.apply_sort();
@@ -2731,6 +2783,8 @@ impl Workspace {
                 },
                 false,
             )
+        } else if let Some(name) = &self.reconnecting {
+            (format!("接続中: {name}…"), false)
         } else if self.loading {
             ("読み込み中…".to_owned(), false)
         } else if let Some(search) = self.search.as_ref().filter(|s| s.running) {

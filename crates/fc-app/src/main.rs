@@ -11,6 +11,7 @@ mod file_icons;
 mod file_ops;
 mod icon_view;
 mod index_view;
+mod mount_view;
 mod preview_pane;
 mod rename_editor;
 mod search_engines;
