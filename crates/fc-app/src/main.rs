@@ -9,6 +9,7 @@ mod context_menu;
 mod dialog;
 mod file_icons;
 mod file_ops;
+mod git_view;
 mod icon_view;
 mod index_view;
 mod mount_view;

@@ -38,6 +38,10 @@ pub struct UiState {
     /// 移動・タグの編集などの前に確認画面を出すか（R-094。設定画面で変える）。`None` なら `config.toml` の
     /// `confirm` に従う。
     pub confirm: Option<bool>,
+    /// Git 管理のフォルダも操作するか（R-136）。`None` なら `config.toml` の `git_folders` に従う。
+    pub git_folders: Option<bool>,
+    /// Git 管理のフォルダで変更したら自動で commit・push するか（R-136）。`None` なら `config.toml` の `git_sync`。
+    pub git_sync: Option<bool>,
     /// 左ペインの Targets のツリーで開いているフォルダ（R-091）。
     pub targets_expanded: HashSet<PathBuf>,
     /// バックアップの設定（R-114。設定画面の「バックアップ」で変える）。
@@ -223,6 +227,8 @@ impl Default for UiState {
             appearance: Appearance::default(),
             search: SearchEngines::default(),
             confirm: None,
+            git_folders: None,
+            git_sync: None,
             targets_expanded: HashSet::new(),
             backups: Vec::new(),
         }

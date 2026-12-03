@@ -11,6 +11,7 @@ pub mod exclude;
 pub mod exec;
 pub mod external_drop;
 pub mod filename;
+pub mod git_sync;
 pub mod index;
 pub mod journal;
 pub mod listing;

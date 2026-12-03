@@ -265,6 +265,10 @@ pub struct Workspace {
     pub(crate) mounts_seen: HashSet<String>,
     /// 再接続中のボリューム名（ステータスバーに「接続中」と出す。R-133）。
     pub(crate) reconnecting: Option<String>,
+    /// Git の commit・push を1つずつ行うための鍵（R-136）。
+    pub(crate) git_lock: Arc<std::sync::Mutex<()>>,
+    /// 次の `finish` で、Git の commit に加える項目（圧縮・解凍で作った物。R-136）。
+    pub(crate) git_extra: Vec<PathBuf>,
     /// 確認画面の上に出す注意（タグの表示名との食い違いなど。R-124）。
     pub(crate) preview_note: Option<String>,
     /// 次の要求で、確認なしの設定でも確認画面を出す（タグの管理からの名前の変更。R-120）。
@@ -405,6 +409,8 @@ impl Workspace {
             }),
             mounts_seen: HashSet::new(),
             reconnecting: None,
+            git_lock: Arc::new(std::sync::Mutex::new(())),
+            git_extra: Vec::new(),
             data,
             registry,
             current: start.clone(),
@@ -449,6 +455,8 @@ impl Workspace {
             released_images: Vec::new(),
         };
         window.set_rem_size(px(this.ui.appearance.font_size));
+        // 画面で変えた Git の設定を、計画・走査に渡す設定に反映する（R-136）
+        this.apply_git_settings();
         // 従来の Targets と Locations を1つの Locations にする（初回だけ。R-123）
         this.migrate_places(cx);
         this.load(start, cx);
@@ -982,6 +990,7 @@ impl Workspace {
             .unwrap_or_default();
         self.set_message(format!("「{name}」を作りました"), false, cx);
         self.select_after_reload = Some(vec![made.clone()]);
+        self.git_sync(vec![made.clone()], "新規フォルダ".to_owned(), cx);
         self.reload(Vec::new(), cx);
         // 名前の変更の画面を開いて、フォルダの名前を入れてもらう（R-099）
         self.name_new_folder(made, window, cx);
@@ -1241,6 +1250,13 @@ impl Workspace {
                 .collect(),
         );
         let renames = outcome.renames();
+        // Git 管理のフォルダなら、触った項目（旧パス・新パス）を commit・push する（R-136）
+        let mut touched: Vec<PathBuf> = renames
+            .iter()
+            .flat_map(|(from, to)| [from.clone(), to.clone()])
+            .collect();
+        touched.append(&mut self.git_extra);
+        self.git_sync(touched, op.clone(), cx);
         self.index_renames(&renames, cx);
         if self.registry.apply_renames(&renames) {
             self.save_registry(cx);
@@ -1398,7 +1414,7 @@ impl Workspace {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut ex = Exclusions::new(config.exclude.clone(), data_dir);
+                    let mut ex = Exclusions::for_config(&config, data_dir);
                     if !content {
                         return search::search(&root, &query, &mut ex, &cancel, SEARCH_LIMIT);
                     }

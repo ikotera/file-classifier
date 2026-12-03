@@ -178,7 +178,7 @@ pub struct Planner<'a> {
 
 impl<'a> Planner<'a> {
     pub fn new(config: &'a Config, vocab: &'a Vocabulary, data_dir: &Path) -> Self {
-        let exclusions = Exclusions::new(config.exclude.clone(), data_dir.to_owned());
+        let exclusions = Exclusions::for_config(config, data_dir.to_owned());
         Self {
             config,
             vocab,
@@ -618,11 +618,23 @@ mod tests {
             skips[1],
             Some(SkipReason::Excluded(ExcludeReason::Hidden(_)))
         ));
+        // Git 管理のフォルダは既定で操作できる（R-136）
+        assert_eq!(skips[2], None);
+        assert!(matches!(skips[3], Some(SkipReason::Missing)));
+        // 設定でオフにすれば従来どおり除外する
+        let config = Config {
+            git_folders: false,
+            ..Config::default()
+        };
+        let vocab = Vocabulary::default();
+        let p = Planner::new(&config, &vocab, &r.join("data")).plan(&Request::AddTags {
+            targets: vec![r.join("repo/x.txt")],
+            tags: vec![t("iv")],
+        });
         assert!(matches!(
-            skips[2],
+            p.items[0].skip,
             Some(SkipReason::Excluded(ExcludeReason::Marker { .. }))
         ));
-        assert!(matches!(skips[3], Some(SkipReason::Missing)));
     }
 
     #[test]

@@ -97,7 +97,7 @@ impl Workspace {
                 let found = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut ex = fc_core::exclude::Exclusions::new(c.exclude.clone(), d);
+                        let mut ex = fc_core::exclude::Exclusions::for_config(&c, d);
                         index::scan(
                             &r,
                             &mut ex,

@@ -278,6 +278,8 @@ impl Workspace {
                 this.end_job(id);
                 match result {
                     Some((r, created)) => {
+                        // 作った物も Git の commit に加える（R-136）
+                        this.git_extra = created.clone();
                         this.select_after_reload = Some(created);
                         this.finish(r, &format!("{}: ", op.label()), false, window, cx)
                     }

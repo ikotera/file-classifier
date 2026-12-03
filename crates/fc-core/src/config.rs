@@ -39,6 +39,10 @@ pub struct Config {
     /// SMB の共有のルートの、サーバー（Ubuntu など）での実パス（R-103）。NFD の名前を NFC に直す
     /// convmv のコマンドで、マウント先（ボリュームのルート）をこのパスに置き換える。
     pub server_root: String,
+    /// Git 管理のフォルダ（`.git` を含むフォルダの中）も操作するか（R-136・Q14）。オフなら §6.1 の従来どおり除外する。
+    pub git_folders: bool,
+    /// Git 管理のフォルダで変更したら、触った項目だけを自動で commit し、上流へ push するか（R-136・Q15）。
+    pub git_sync: bool,
 }
 
 impl Default for Config {
@@ -51,6 +55,8 @@ impl Default for Config {
             folder_sizes: true,
             network_trash: "ゴミ箱".to_owned(),
             server_root: "/srv/samba/SG16TB".to_owned(),
+            git_folders: true,
+            git_sync: true,
         }
     }
 }

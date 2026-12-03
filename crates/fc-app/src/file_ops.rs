@@ -170,6 +170,8 @@ impl Workspace {
                             text += &format!("、失敗 {} 件（{first}）", failed.len());
                         }
                         this.set_message(text, !failed.is_empty(), cx);
+                        // Git 管理のフォルダなら、作った物を commit・push する（R-136）
+                        this.git_sync(made.clone(), "コピー".to_owned(), cx);
                         this.select_after_reload = Some(made);
                     }
                 }

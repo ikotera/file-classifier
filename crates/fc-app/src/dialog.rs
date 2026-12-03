@@ -314,6 +314,25 @@ impl Workspace {
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_confirm(cx))),
                 )
+                // Git と連携する（R-136）
+                .child(
+                    checkbox(
+                        "git-folders",
+                        "Git 管理のフォルダ（.git を含むフォルダの中）も操作する（.git フォルダ自体には立ち入らない）",
+                        self.git_folders_enabled(),
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_git_folders(cx))),
+                )
+                .child(
+                    checkbox(
+                        "git-sync",
+                        "Git 管理のフォルダで変更したら、変えた項目だけを自動で commit し、上流のブランチへ push する",
+                        self.git_sync_enabled(),
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_git_sync(cx))),
+                )
                 .child(self.render_search_engines(state, theme, cx))
                 .into_any_element(),
             SettingsTab::Backup => self

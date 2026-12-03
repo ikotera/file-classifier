@@ -28,6 +28,8 @@ const PACKAGE_EXTENSIONS: [&str; 18] = [
 ];
 
 /// これを含むフォルダは、その中ごと対象外にする（Git 管理下、Obsidian の vault）。
+/// `.git` は設定「Git 管理のフォルダも操作する」（R-136・Q14）がオンなら目印にしない
+/// （`.git` フォルダ自体は隠し項目なので、引き続き立ち入らない）。
 const MARKER_DIRS: [&str; 2] = [".git", ".obsidian"];
 
 /// 対象外の理由。
@@ -64,17 +66,33 @@ impl fmt::Display for ExcludeReason {
 pub struct Exclusions {
     configured: Vec<PathBuf>,
     data_dir: PathBuf,
+    /// Git 管理のフォルダも対象にするか（R-136）。
+    git_folders: bool,
     /// フォルダ自身（祖先は含まない）の判定結果。
     cache: HashMap<PathBuf, Option<ExcludeReason>>,
 }
 
 impl Exclusions {
+    /// Git 管理のフォルダは対象外にする（従来の判定）。設定に従うには [`Self::for_config`]。
     pub fn new(configured: Vec<PathBuf>, data_dir: PathBuf) -> Self {
         Self {
             configured,
             data_dir,
+            git_folders: false,
             cache: HashMap::new(),
         }
+    }
+
+    /// 設定（除外フォルダ、Git 管理のフォルダも操作するか）に従う判定。
+    pub fn for_config(config: &crate::config::Config, data_dir: PathBuf) -> Self {
+        Self::new(config.exclude.clone(), data_dir).with_git_folders(config.git_folders)
+    }
+
+    /// Git 管理のフォルダ（`.git` を含むフォルダの中）も対象にするか（R-136・Q14）。
+    pub fn with_git_folders(mut self, allow: bool) -> Self {
+        self.git_folders = allow;
+        self.cache.clear();
+        self
     }
 
     /// パス（自身と全ての祖先）が対象外か。パスは絶対パスで渡す。
@@ -133,6 +151,7 @@ impl Exclusions {
             .or_else(|| {
                 MARKER_DIRS
                     .iter()
+                    .filter(|m| !(self.git_folders && **m == ".git"))
                     .find(|m| dir.join(m).exists())
                     .map(|&marker| ExcludeReason::Marker {
                         dir: dir.to_owned(),
@@ -218,6 +237,34 @@ mod tests {
         ));
         assert_eq!(ex.check(&root.join("ok/sub/a.txt")), None);
         assert_eq!(ex.check(&root.join("ok/sub")), None);
+    }
+
+    #[test]
+    fn git_folders_can_be_allowed() {
+        let tmp = crate::test_util::tempdir();
+        let root = tmp.path();
+        for d in ["repo/.git", "repo/src", "repo/vault/.obsidian"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let mut ex = Exclusions::new(Vec::new(), root.join("data")).with_git_folders(true);
+        assert_eq!(ex.check(&root.join("repo/src/main.rs")), None);
+        assert_eq!(ex.check(&root.join("repo")), None);
+        // .git フォルダ自体には立ち入らない。Obsidian の vault の除外は残る
+        assert!(matches!(
+            ex.check(&root.join("repo/.git/config")),
+            Some(ExcludeReason::Hidden(_))
+        ));
+        assert!(matches!(
+            ex.check(&root.join("repo/vault/note.md")),
+            Some(ExcludeReason::Marker {
+                marker: ".obsidian",
+                ..
+            })
+        ));
+        let config = crate::config::Config::default();
+        assert!(config.git_folders);
+        let mut ex = Exclusions::for_config(&config, root.join("data"));
+        assert_eq!(ex.check(&root.join("repo/src/main.rs")), None);
     }
 
     #[test]

@@ -244,10 +244,8 @@ fn run(cli: &Cli) -> Result<ExitCode, String> {
         Command::Search { query, dir } => {
             let query = fc_core::search::Query::parse(query)?;
             let root = absolute(dir.as_deref().unwrap_or(Path::new(".")))?;
-            let mut ex = fc_core::exclude::Exclusions::new(
-                env.config.exclude.clone(),
-                env.data.path().to_owned(),
-            );
+            let mut ex =
+                fc_core::exclude::Exclusions::for_config(&env.config, env.data.path().to_owned());
             let started = std::time::Instant::now();
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let result = fc_core::search::search(&root, &query, &mut ex, &cancel, 5000);
@@ -424,10 +422,8 @@ fn index_command(env: &Env, find: Option<&str>, roots: &[PathBuf]) -> Result<Exi
     for root in roots {
         let started = std::time::Instant::now();
         let progress = ScanProgress::default();
-        let mut ex = fc_core::exclude::Exclusions::new(
-            env.config.exclude.clone(),
-            env.data.path().to_owned(),
-        );
+        let mut ex =
+            fc_core::exclude::Exclusions::for_config(&env.config, env.data.path().to_owned());
         if let Some(found) = index::scan(&root, &mut ex, &skip, &cancel, &progress) {
             let n = found.len();
             idx.replace_root(&root, found, fc_core::journal::now_secs());
