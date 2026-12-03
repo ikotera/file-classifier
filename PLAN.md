@@ -1105,11 +1105,11 @@ S0 の結論（Q5）: GPUI 本体だけで約 57 MB かかり、これが下限�
 | 2026-10-22 | GPUI で、ある view の更新中（アクションの処理など）に `cx.open_window` すると、新しいウィンドウの初期化はその更新の中で走る。そこで元の view を `read` すると「already being updated」で panic する。必要なデータは開く前に読んで渡す | S32（R-110） | distill 済み → [[GPUIの複数ウィンドウ]]（追記） |
 | 2026-10-22 | GPUI の Tab 移動は、フォーカスを `tab_stop(true)` にして `track_focus` で描けば、描いた順に `window.focus_next()`・`focus_prev()` で回る。後ろにある欄（ツールバーの検索欄など）は tab_stop から外す | S32（R-108） | distill 済み → [[GPUIの初期フォーカス]]（追記） |
 | 2026-10-22 | 画面の確認で、`screencapture -l` で撮ったウィンドウの画像は、手前に別の窓があると古いままのことがある。常に手前に出る窓（キーボードの表示など）にクリックが当たることもある。全画面で撮って確かめる。Finder に AppleScript を送ると TCC の許可の確認が出るので送らない | S32 の確認 | distill 済み → [[macOS GUIアプリの自動操作テスト]]（追記） |
-| 2026-12-03 | GPUI 0.2 には外向きのドラッグの API が無い。アプリの中のドラッグ（`on_drag`）がウィンドウの外へ出たことを `on_drag_move` で見て、AppKit の `beginDraggingSessionWithItems:event:source:`（`NSApp.currentEvent` の mouseDragged と contentView、`NSURL` を pasteboard writer に、source は objc2 の `define_class!`）で macOS のドラッグに切り替え、`cx.stop_active_drag` で中のドラッグを消す。戻ってきたら GPUI が `ExternalPaths` として受ける | S35（R-134） | 未 |
-| 2026-12-03 | macOS のドラッグ・ペーストボードから読んだファイルのパスは NFD（ファイルシステムの表現）になる。そのまま rename の行き先に使うと名前が NFD に変わるので、親フォルダの一覧と NFC で照らして実際の綴りに直す | S35（R-134） | 未 |
-| 2026-12-03 | AppleScript にパスを渡すときは、文字列に埋め込まず `osascript -e 'on run argv' … -- <パス>…` の引数で渡すとエスケープが要らない。`POSIX file` は Finder の tell の外で alias にする | S35（R-135） | 未 |
-| 2026-12-03 | ネットワークドライブの接続先は `mount` の出力（`//user@server/share on /Volumes/share (smbfs, …)`）から読める。`smb:` を前に付ければ `mount volume` に渡せる URL になる。マウントされているかは、マウント先と親のデバイス番号を比べて判定し、ネットワークの stat は UI のスレッドで行わない | S36（R-133） | 未 |
-| 2026-12-03 | 触った項目だけを commit するには、`git add -A -- <パス>` の後に `git diff --cached --no-renames --name-only -z -- <パス>` で変わったファイルを出し、それを `git commit -- <ファイル>` に渡す（`--only` の動きで、ほかのステージはそのまま残る）。Git が知らないパスを commit に渡すと失敗するので、空のフォルダ・消えた未追跡の物は除く。`git check-ignore -z` は `--stdin` が要り、`--literal-pathspecs` を付けると拒まれる | S37（R-136） | 未 |
+| 2026-12-03 | GPUI 0.2 には外向きのドラッグの API が無い。アプリの中のドラッグ（`on_drag`）がウィンドウの外へ出たことを `on_drag_move` で見て、AppKit の `beginDraggingSessionWithItems:event:source:`（`NSApp.currentEvent` の mouseDragged と contentView、`NSURL` を pasteboard writer に、source は objc2 の `define_class!`）で macOS のドラッグに切り替え、`cx.stop_active_drag` で中のドラッグを消す。戻ってきたら GPUI が `ExternalPaths` として受ける | S35（R-134） | distill 済み → [[GPUIの外向きドラッグ]] |
+| 2026-12-03 | macOS のドラッグ・ペーストボードから読んだファイルのパスは NFD（ファイルシステムの表現）になる。そのまま rename の行き先に使うと名前が NFD に変わるので、親フォルダの一覧と NFC で照らして実際の綴りに直す | S35（R-134） | distill 済み → [[SMB共有のUnicode正規化]]（追記） |
+| 2026-12-03 | AppleScript にパスを渡すときは、文字列に埋め込まず `osascript -e 'on run argv' … -- <パス>…` の引数で渡すとエスケープが要らない。`POSIX file` は Finder の tell の外で alias にする | S35（R-135） | distill 済み → [[AppleScriptへのパスの引数渡し]] |
+| 2026-12-03 | ネットワークドライブの接続先は `mount` の出力（`//user@server/share on /Volumes/share (smbfs, …)`）から読める。`smb:` を前に付ければ `mount volume` に渡せる URL になる。マウントされているかは、マウント先と親のデバイス番号を比べて判定し、ネットワークの stat は UI のスレッドで行わない | S36（R-133） | distill 済み → [[ネットワークドライブの接続先の記録と再接続]] |
+| 2026-12-03 | 触った項目だけを commit するには、`git add -A -- <パス>` の後に `git diff --cached --no-renames --name-only -z -- <パス>` で変わったファイルを出し、それを `git commit -- <ファイル>` に渡す（`--only` の動きで、ほかのステージはそのまま残る）。Git が知らないパスを commit に渡すと失敗するので、空のフォルダ・消えた未追跡の物は除く。`git check-ignore -z` は `--stdin` が要り、`--literal-pathspecs` を付けると拒まれる | S37（R-136） | distill 済み → [[Gitの触った項目だけのcommit]] |
 
 ---
 
@@ -1117,6 +1117,7 @@ S0 の結論（Q5）: GPUI 本体だけで約 57 MB かかり、これが下限�
 
 | 日付 | 内容 |
 |---|---|
+| 2026-12-04 | §12 の気づき5件（S35〜S37）を knowledge-base へ distill 済みにした（版は上げない） |
 | 2026-12-03 | WISHLIST.md を導入（§8.1 の原文の置き場所を移す）。R-133〜R-136 を §8.3 に転記し、S35〜S37 に割り当て。Q14〜Q17 を §10.4 に |
 | 2026-12-03 | S35 完了（v1.13.0）。R-134・R-135。§9.36 を追加 |
 | 2026-12-03 | S36 完了（v1.14.0）。R-133。§9.37 を追加 |
