@@ -9,6 +9,7 @@ pub mod config;
 pub mod errlog;
 pub mod exclude;
 pub mod exec;
+pub mod external_drop;
 pub mod filename;
 pub mod index;
 pub mod journal;

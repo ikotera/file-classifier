@@ -539,6 +539,13 @@ impl Workspace {
             any,
             |this, w, cx| this.trash(&Trash, w, cx),
         ));
+        // Finder と同じく「ゴミ箱に入れる」の次（R-135）
+        v.push(MenuEntry::run(
+            format!("情報を見る{n}"),
+            "⌘I",
+            any,
+            |this, _, cx| this.show_info(cx),
+        ));
         v.push(MenuEntry::Separator);
         v.push(MenuEntry::run(
             format!("名前を変更{n}"),

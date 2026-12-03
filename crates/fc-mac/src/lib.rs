@@ -1,7 +1,9 @@
 //! macOS 固有の処理（ゴミ箱、既定アプリで開く、クリップボード等）を置く（PLAN.md §9.1）。
 
 pub mod archive;
+pub mod drag;
 pub mod finder_ext;
+pub mod finder_info;
 pub mod icons;
 pub mod trash;
 pub mod window;

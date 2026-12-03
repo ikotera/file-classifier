@@ -8,14 +8,18 @@
 //! - 一覧の行（アイコン表示のセル）は、ドラッグしてフォルダの行・左ペインの Targets・Locations・
 //!   パスの表示に落とすと、そこへ移動する。選んでいる行をドラッグすると、選んでいる全ての項目を動かす。
 //! - 複製は取り消し（⌘Z）の対象外（元は変えないため）。進み具合を出し、途中で止めると作った物を消す。
+//! - Finder・デスクトップ・他のアプリから落とされた項目（GPUI の `ExternalPaths`）も、同じ所で受ける。
+//!   Finder と同じく、同じボリュームなら移動、別のボリュームならコピー、⌥ を押していればコピー（R-134）。
+//! - 一覧の項目をウィンドウの外までドラッグすると、macOS の標準のドラッグに切り替え、Finder 等へ
+//!   持ち出せる（`fc_mac::drag`。R-134）。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use fc_core::plan::Request;
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, Window,
-    div,
+    Context, DragMoveEvent, ExternalPaths, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, Styled, Window, div, px,
 };
 
 use crate::theme::Theme;
@@ -222,7 +226,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = *theme;
+        let external_dest = dest.clone();
         el.drag_over::<FilesDrag>(move |s, _, _, _| {
+            s.bg(theme.selection.opacity(0.25))
+                .border_color(theme.selection)
+        })
+        .drag_over::<ExternalPaths>(move |s, _, _, _| {
             s.bg(theme.selection.opacity(0.25))
                 .border_color(theme.selection)
         })
@@ -236,14 +245,157 @@ impl Workspace {
                 cx,
             );
         }))
+        // Finder 等から落とされた項目（R-134）
+        .on_drop(cx.listener(move |this, d: &ExternalPaths, window, cx| {
+            this.drop_external(d.paths().to_vec(), external_dest.clone(), window, cx);
+        }))
+    }
+
+    /// 一覧（とアイコン表示）の空いている所に落とされたら、表示中のフォルダへ入れる（R-134）。
+    /// Finder 等からの項目だけを受ける（アプリの中の項目は、もともと表示中のフォルダにある）。
+    /// フォルダの行・セルの上なら、そちらが先に受ける（`on_drop` は子から順に呼ばれる）。
+    pub(crate) fn drop_into_current<E: InteractiveElement>(
+        &self,
+        el: E,
+        cx: &mut Context<Self>,
+    ) -> E {
+        // タグの一覧・検索の結果には、入れるフォルダが無い
+        if self.search.is_some() {
+            return el;
+        }
+        el.can_drop(|value, _, _| {
+            value
+                .downcast_ref::<ExternalPaths>()
+                .is_some_and(|e| !e.paths().is_empty())
+        })
+        .on_drop(cx.listener(|this, d: &ExternalPaths, window, cx| {
+            let dest = this.current.clone();
+            this.drop_external(d.paths().to_vec(), dest, window, cx);
+        }))
+    }
+
+    /// Finder 等から落とされた項目を、`dest` へ移動またはコピーする（R-134・Q17）。同じボリュームの項目は
+    /// 移動（確認画面・自動タグ・⌘Z はほかの移動と同じ）、別のボリュームの項目と、⌥ を押しているときは
+    /// コピー（複製）。名前をディスク上の綴り（NFC 等）に直す・ボリュームを調べるのは裏で行う。
+    pub(crate) fn drop_external(
+        &mut self,
+        paths: Vec<PathBuf>,
+        dest: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let force_copy = fc_mac::drag::option_key_down();
+        cx.spawn_in(window, async move |this, cx| {
+            let (plan, dest) = cx
+                .background_executor()
+                .spawn(async move {
+                    let dest = fc_core::external_drop::resolve_stored_names(&[dest])
+                        .pop()
+                        .unwrap_or_default();
+                    let paths = fc_core::external_drop::resolve_stored_names(&paths);
+                    (
+                        fc_core::external_drop::plan_drop(&paths, &dest, force_copy),
+                        dest,
+                    )
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if plan.moves.is_empty() && plan.copies.is_empty() {
+                    return this.set_message(
+                        "移動・コピーする項目がありません（同じフォルダか、自分の中です）",
+                        false,
+                        cx,
+                    );
+                }
+                if !plan.copies.is_empty() {
+                    this.duplicate(plan.copies, dest.clone(), window, cx);
+                }
+                if !plan.moves.is_empty() {
+                    this.request(
+                        Request::Move {
+                            targets: plan.moves,
+                            dest,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// アプリの中のドラッグがウィンドウの外へ出たら、macOS の標準のドラッグに切り替える（R-134）。
+    /// 以後は Finder・デスクトップ・他のアプリに落とせる。ウィンドウへ戻ってきた物は、外からの
+    /// ドロップ（`ExternalPaths`）として受ける。
+    pub(crate) fn on_files_drag_move(
+        &mut self,
+        e: &DragMoveEvent<FilesDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = e.event.position;
+        let size = window.viewport_size();
+        let outside =
+            pos.x < px(0.0) || pos.y < px(0.0) || pos.x > size.width || pos.y > size.height;
+        if !outside {
+            return;
+        }
+        let paths = e.drag(cx).paths.clone();
+        if !fc_mac::drag::begin_file_drag(&paths) {
+            return;
+        }
+        cx.stop_active_drag(window);
+        // 置き先（Finder 等）が移動したら、一覧を読み直す
+        cx.spawn(async move |this, cx| {
+            // ドラッグは長くても数分。終わりを 0.2 秒ごとに見る（上限 30 分）
+            for _ in 0..9000 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                if let Some(moved) = fc_mac::drag::take_finished_drag() {
+                    if moved {
+                        this.update(cx, |this, cx| this.reload(Vec::new(), cx)).ok();
+                    }
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Finder の「情報を見る」のウィンドウを、選んでいる各項目について開く（⌘I。R-135）。
+    pub(crate) fn show_info(&mut self, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return self.set_message("右ペインで項目を選択してください", true, cx);
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { fc_mac::finder_info::show_info(&paths) })
+                .await;
+            if let Err(e) = result {
+                this.update(cx, |this, cx| {
+                    this.set_message(format!("情報を見る: 失敗しました（{e}）"), true, cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 }
 
 /// ドラッグ中の物が、`dest` へ移せる項目（`dest` 自身やその親を含まない）か。
+/// Finder 等からの項目（`ExternalPaths`）も受ける（細かい判定は落とした後に行う。R-134）。
 pub(crate) fn can_drop_files(value: &dyn std::any::Any, dest: &Path) -> bool {
     value
         .downcast_ref::<FilesDrag>()
         .is_some_and(|d| d.paths.iter().all(|p| !dest.starts_with(p)))
+        || value
+            .downcast_ref::<ExternalPaths>()
+            .is_some_and(|e| !e.paths().is_empty())
 }
 
 /// 1つの項目を `dest` の中へ複製し、作った物のパスを返す。

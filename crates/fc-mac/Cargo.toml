@@ -10,7 +10,7 @@ license.workspace = true
 fc-core = { path = "../fc-core" }
 unicode-normalization = "0.1.25"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSPasteboard", "NSPasteboardItem", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSGraphics", "NSApplication", "NSWindow", "NSEvent", "NSResponder", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSPasteboard", "NSPasteboardItem", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSGraphics", "NSApplication", "NSWindow", "NSEvent", "NSResponder", "NSView", "NSDragging", "NSDraggingItem", "NSDraggingSession", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSError", "NSString", "NSArray", "NSEnumerator", "NSData", "NSDictionary", "NSGeometry", "objc2-core-foundation"] }
 
 [lints]

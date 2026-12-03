@@ -70,7 +70,8 @@ actions!(
         RebuildIndex,
         OpenSettings,
         OpenTags,
-        ShowVersion
+        ShowVersion,
+        GetInfo
     ]
 );
 
@@ -113,6 +114,8 @@ builtin_keys! {
     "cmd-r" => Refresh,
     "cmd-z" => Undo,
     "cmd-backspace" => Trash,
+    // Finder の「情報を見る」（R-135）
+    "cmd-i" => GetInfo,
     "cmd-c" => CopyFiles,
     // カット・ペースト（Windows と同じ。R-095）
     "cmd-x" => CutFiles,
@@ -2872,6 +2875,8 @@ impl Render for Workspace {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_empty_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_empty_right_down))
         };
+        // Finder 等から一覧の空いている所に落とすと、表示中のフォルダへ入れる（R-134）
+        let list = self.drop_into_current(list, cx);
         let preview = self.render_preview_pane(&theme);
         div()
             .key_context(if self.capturing.is_some() {
@@ -2919,6 +2924,9 @@ impl Render for Workspace {
                 d.font_family(family)
             })
             .on_mouse_move(cx.listener(Self::on_drag_move))
+            // 項目のドラッグがウィンドウの外へ出たら macOS のドラッグにする（R-134）
+            .on_drag_move(cx.listener(Self::on_files_drag_move))
+            .on_action(cx.listener(|this, _: &GetInfo, _, cx| this.show_info(cx)))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.end_drag(cx)),
