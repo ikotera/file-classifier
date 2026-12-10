@@ -8,7 +8,7 @@ default-members = ["crates/fc-core", "crates/fc-mac", "crates/fc-cli"]
 version = "1.15.0"
 edition = "2024"
 rust-version = "1.95"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
