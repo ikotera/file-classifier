@@ -1117,6 +1117,7 @@ S0 の結論（Q5）: GPUI 本体だけで約 57 MB かかり、これが下限�
 
 | 日付 | 内容 |
 |---|---|
+| 2026-12-12 | GitHub Actions のビルド（`.github/workflows/build-macos.yml`）を追加。`cargo test --locked` と `scripts/bundle.sh`（ad-hoc 署名の .app）を Actions で行い、zip を成果物にする（アプリの動作は変えないので版は上げない） |
 | 2026-12-04 | §12 の気づき5件（S35〜S37）を knowledge-base へ distill 済みにした（版は上げない） |
 | 2026-12-03 | WISHLIST.md を導入（§8.1 の原文の置き場所を移す）。R-133〜R-136 を §8.3 に転記し、S35〜S37 に割り当て。Q14〜Q17 を §10.4 に |
 | 2026-12-03 | S35 完了（v1.13.0）。R-134・R-135。§9.36 を追加 |

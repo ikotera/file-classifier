@@ -1,0 +1,67 @@
+# macOS 用 .app（file-classifier.app）を Actions 上でビルドして成果物（zip）として上げる。
+# 手元の Mac ではリリースビルドしない方針（scripts/bundle.sh を Actions から呼ぶ）。
+# 方針: dotfiles の shared-references/dev/public-repo-and-ci.md
+name: build-macos
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE*"
+      - ".gitignore"
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  APP_NAME: "file-classifier"
+
+jobs:
+  build:
+    runs-on: macos-latest # Apple Silicon（arm64）。公開リポジトリでは無料
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # 既定のビルド対象（default-members）は GUI を含まない3クレート。
+      # git_sync のテストが commit するため、CI 用の架空の作者を環境変数で与える（リポジトリ設定は変えない）。
+      - name: テスト
+        env:
+          GIT_AUTHOR_NAME: ci
+          GIT_AUTHOR_EMAIL: ci@example.invalid
+          GIT_COMMITTER_NAME: ci
+          GIT_COMMITTER_EMAIL: ci@example.invalid
+        run: cargo test --locked
+
+      # bundle.sh が cargo build --release（fc-app・fc-cli）・アイコン生成・Info.plist・ad-hoc 署名まで行う。
+      # --install は付けない（/Applications には触らない）。
+      - name: .app を組み立てる
+        run: bash scripts/bundle.sh
+
+      # upload-artifact は実行権限を保持しないため、ditto で zip にしてから上げる。
+      - name: zip にする
+        run: |
+          mkdir -p out
+          ditto -c -k --sequesterRsrc --keepParent "dist/${APP_NAME}.app" "out/${APP_NAME}.app.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: file-classifier-macos-arm64-${{ github.sha }}
+          path: out/*
+          retention-days: 7
+          if-no-files-found: error
